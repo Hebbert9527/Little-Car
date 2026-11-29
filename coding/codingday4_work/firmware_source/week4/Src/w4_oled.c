@@ -30,7 +30,7 @@ void W4Oled_GetStats(W4OledStats *out)
 #endif
 
 #define PERIOD_MS 50U
-#define TRANSFER_BUDGET_MS 8U
+#define TRANSFER_BUDGET_MS 25U
 #define CHUNK_SIZE 16U
 #define ROWS 4U
 #define CHUNKS_PER_PAGE (W4_OLED_WIDTH / CHUNK_SIZE)

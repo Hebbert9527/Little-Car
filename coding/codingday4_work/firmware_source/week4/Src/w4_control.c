@@ -417,7 +417,7 @@ static void control_step(uint32_t now) {
         }
         float speed_limit=fminf(w4_config.max_v,0.18f);
 #ifdef W4_REAR_FORWARD
-        speed_limit=fminf(cruise(speed_limit,dt),0.18f);
+        speed_limit=fminf(cruise(speed_limit,dt),w4_config.max_v);
 #endif
         W4NoeticCommand command=W4Maze_Track(&n.pose,speed_limit,dt);
         if(!command.valid) {
@@ -468,22 +468,26 @@ static void control_step(uint32_t now) {
                 begin_maze_recover(&n,now,side,1U);
                 return;
             }
-            /* Channel 2: zero-lag raw LiDAR proximity guard around front/tire flanks. */
+            /* Channel 2: zero-lag speed-adaptive raw LiDAR proximity guard around front/tire flanks. */
             if(prox_ok && command.v>0.03f) {
+                float v_meas=fmaxf(0.0f,0.5f*(vl+vr));
+                float front_guard=fmaxf(0.14f,0.105f+0.22f*v_meas);
+                float flank_guard=fmaxf(0.13f,0.105f+0.15f*v_meas);
+                uint32_t prox_debounce_ms=(v_meas>0.22f)?50U:100U;
                 int8_t prox_side=0;
                 uint8_t prox_reason=0;
-                if(prox.front_m<0.14f) {
+                if(prox.front_m<front_guard) {
                     prox_reason=2U;
                     if(prox.fl_m+0.03f<prox.fr_m) prox_side=-1;
                     else if(prox.fr_m+0.03f<prox.fl_m) prox_side=1;
-                } else if(prox.fl_m<0.13f && command.w>=-0.05f) {
+                } else if(prox.fl_m<flank_guard && command.w>=-0.05f) {
                     prox_reason=3U; prox_side=-1;
-                } else if(prox.fr_m<0.13f && command.w<=0.05f) {
+                } else if(prox.fr_m<flank_guard && command.w<=0.05f) {
                     prox_reason=3U; prox_side=1;
                 }
                 if(prox_reason) {
                     if(!maze_prox_since) maze_prox_since=now;
-                    if(now-maze_prox_since>=100U) {
+                    if(now-maze_prox_since>=prox_debounce_ms) {
                         begin_maze_recover(&n,now,prox_side,prox_reason);
                         return;
                     }

@@ -1,23 +1,23 @@
 # Coding Day 4 当前进度与聊天交接
 
-最后保存于 2026-11-29。最新状态见第78节：新增碰墙/卡轮双通道检测与安全斜退脱困重规划（4 扇区原始雷达护盾 + 双编码器 0.35 s 堵转检测 + 刹停/后墙验空/10 cm 斜退/回稳/临时障碍烙印与清亲和力重规划 + 3 次熔断）、`GOAL_BLOCKED` 终点安全吸附（0.35 m 内偏向来路侧吸附且残影消退后自动切回原目标）与过弯防切角调优（35° 原地转向阈值 + 18→11 cm 动态弯道前瞻），15 组 Cortex-M4（含 19 个迷宫场景）回归全通过，已完成上板烧录及 117,892 有效 HEX 字节独立读回校验（差异 0）。
+最后保存于 2026-11-29。最新状态见第81节（已烧录并完成 512 KiB 独立读回逐字节校验，差异 0）：修复 10 ms DMA 放大 `P` 帧 BLE 流量与 `U` 帧 `?` 闪烁导致的蓝牙 80 B 断连（BLE 总带宽降载超 2 倍至 `~4.3–5.0 KB/s`），保留第 80 节 `W4_LIDAR_RANGE_OFFSET_M=0.258f` 雷达标定与第 79 节 10 ms 雷达去畸变、3-DOF ICP、`U` 增量地图帧、速度自适应控制及前端 `imshow` 物理网格渲染。
 
-> **当前板上已更新为碰墙斜退脱困 + 终点安全吸附版 `build/bump_backoff_recovery`。** 15 组 Cortex-M4（19 阶段迷宫）全通过；117,892 个有效 HEX 字节独立读回差异 0；烧录前后 TIM4/TIM12 PWM 寄存器全 0。
+> **当前板上已烧录第 81 节 `build/ble_rate_fix`（BLE 降载防断连 + `0.258 m` 雷达标定版）。** Cortex-M4 回归 + 37/37 PC 回归通过；全片 524,288 字节（122,124 有效 HEX 字节 + 其余 `0xFF`）独立读回差异 0；烧录后 TIM4/TIM12 四路 PWM 寄存器全 0。
 
 **当前聊天入口：`D:\EMBEGGed\week4codingday\coding\coding(1)\coding\README.md`。** 本次操作使用该目录的活动工程及日志。早期记录中的其他绝对路径、串口和硬件状态仅供历史参考，当前接续见第 78 节，第 44 至 61 节保留历史实车结果。第22至43节保留整车联调记录。
 
-## 1. 最关键的当前状态（第78节）
+## 1. 最关键的当前状态（第81节）
 
 | 项目 | 当前事实 |
 |---|---|
-| 板上固件 | `codingday4_work/firmware_source/build/bump_backoff_recovery/Week4_Integrated.hex`，碰墙斜退脱困 + 终点安全吸附 + 过弯防切角版 |
-| HEX SHA256 | `0e30a8a2bc7cb7afe70e1741b579c4d90a6cde5309bb727c08e2d870fcc8dacc` |
-| ELF SHA256 | `6a2ffd858c7345b4501814ff7f813d069d85c4b5f09b2ac6e572bd26fb753f07` |
-| 验证 | 15 组 Cortex-M4（含 19 阶段迷宫闭环）全通过；117,892 有效 HEX 字节独立读回差异 0；烧录后 TIM4/TIM12 四路 PWM 寄存器全 0 |
-| 导航 | 5 cm 网格 + 1.5°（240 射线）；原始点云 4 扇区实时近距护盾（前 14 cm / 左右前胎侧 13 cm / 后 16 cm 倒车验空）；双编码器 0.35 s 堵转 + 10 cm 斜退 + `state=5` 临时障碍烙印重规划 + 3 次熔断；`GOAL_BLOCKED` 0.35 m 安全吸附（保留 `PHYSICAL_RADIUS=15 cm`）；过弯 35° 原地转 + 18→11 cm 动态前瞻；确认雷达位于两轮轴心正上方（`W4_C1_FORWARD_OFFSET_M=0`, `W4_C1_LEFT_OFFSET_M=0`）；预留 `W4_LIDAR_RANGE_OFFSET_M=0.0f` 待卷尺核对 |
-| 前端 | 新鲜扫描行（`age < 1000 ms`）实时同步板端擦除残影 `# -> .`，离线/失联保留墙体；默认 ±5 m 视野 |
-| 电机约定 | 车尾前置、逻辑左右交换；固定直行逻辑左0.3099/右0.3559，CAL约定及编码器参数保留 |
-| 实车条件 | 已于 2026-11-29 16:03 烧录校验并复位（备份见 `build/bump_backoff_recovery/before_flash.bin`）；待开展碰墙脱困/终点吸附实车联调及第 77 节保留待办（卷尺核对雷达偏置、扫描速率与车速优化、终点掉头万向轮优化） |
+| 板上固件 | `codingday4_work/firmware_source/build/ble_rate_fix/Week4_Integrated.hex`，BLE 降载防断连 + `W4_LIDAR_RANGE_OFFSET_M=0.258f` 雷达标定 + 10 ms 去畸变 + 3-DOF ICP + 增量 `U` 帧 + 速度自适应控制版 |
+| HEX SHA256 | `997248e19cb9858bc29739e260bc296092471146ef4c64c8a8c75d3a36e50d08` |
+| ELF SHA256 | `5620f0a8638af80989579eab41659211aa5c980aa2d021f4d3f69d3aa7ca7ce8` |
+| 验证 | Cortex-M4 回归 + 37/37 PC 回归全通过；全片 524,288 B（122,124 有效 HEX 字节 + 其余 `0xFF`）独立读回差异 0；烧录后 TIM4/TIM12 四路 PWM 寄存器全 0 |
+| 导航与建图 | 5 cm 网格 + 1.5°（240 射线）+ `W4_LIDAR_RANGE_OFFSET_M=0.258f` + 10 ms DMA 实时位姿外推去畸变 + 正则化 3-DOF 点到线 ICP（`x,y,θ`）+ 50 ms 无 `?` 闪烁 RLE 增量 `U` 帧 + 100 ms `M` 整行自愈 + 20 Hz `P` 帧（BLE 总带宽 `~4.3–5.0 KB/s`）；速度自适应护盾与斜退脱困、`GOAL_BLOCKED` 0.35 m 安全吸附、弯前曲率预瞄降速 |
+| 前端 | 支持 `U` 增量帧与 `M` 全行自愈，左图精确 5 cm 物理网格 `imshow` 渲染（20 FPS，初始默认 5 cm / ±5.3 m）；默认 ±5 m 视野 |
+| 电机约定 | 车尾前置、逻辑左右交换；固定直行逻辑左0.3099/右0.3559，默认 MAZE 速度 `0.18 m/s`，`pwm_limit=0.40`，CAL 约定及编码器参数保留 |
+| 实车条件 | 已于 2026-11-29 17:45 烧录校验并复位（独立读回见 `build/ble_rate_fix/readback_20261129.bin`）；建议主板与蓝牙模块断电重启一次后连接新版前端，验证稳定连接及 50/100 cm 笔直建图 |
 
 用匹配 `build/path_clear_fix` 的ELF解释当前RAM。第67节 `static_walls_5m` 为上一版，备份及身份检查在 `build/path_clear_fix/before_flash.bin`、`previous_identity.json`。
 
@@ -1245,3 +1245,80 @@ RTOS初始化/内核/1kHz时基/队列信号量互斥锁/线程创建/调度器�
   - `mode=UR reset=HWrst -w ... -v -rst` 烧录并复位成功（`Download verified successfully`）。
   - 独立 HOTPLUG 读回 `build/bump_backoff_recovery/readback_20261129.bin`，逐字节核对全部 **117,892** 个有效 HEX 字节，**差异 0**；读回确认 TIM4 (`0x40000834`) 与 TIM12 (`0x40001834`) 四路 PWM 比较寄存器全为 `0x00000000`。
   - 下一步可在宽通道先手动轻挡单侧车轮验证斜退绕行与万向轮表现，再开展贴墙终点和迷宫实车联调。
+
+## 79. 2026-11-29 对标 NoeticMaze 纯软件优化：10 ms 雷达去畸变 + 3-DOF ICP + 增量 `U` 帧 + 前端 `imshow` + 速度自适应控制（已全片擦除烧录校验）
+
+按用户要求暂不涉及硬件（未烧录、未改动电机 `pwm_limit=0.40`、默认 MAZE 速度 `0.18 m/s`、硬件标定参数及 `W4_LIDAR_RANGE_OFFSET_M=0.0f`），完成所有可独立验证的纯软件改造：
+
+### 具体改动
+
+1. **雷达 DMA 批延迟降低 5 倍 + 实时位姿外推去畸变（`week4/Inc/lidar_dma.h`、`week4/Src/w4_maze.c`）**：
+   - `LIDAR_DMA_HALF_SIZE` 由 `1250 B`（50 ms / 半圈）降至 `250 B`（10 ms / 50 点，与 100 Hz 控制和 IMU 节拍一致），直接释放 **3,000 B** SRAM，同时把半块批处理导致的位姿滞后缩小 5 倍。
+   - `W4Maze_Point()` 基于相邻 100 Hz 位姿快照估算世界速度 `(vx, vy)` 并结合 IMU `gz`，在真实多毫秒扫描中将位姿外推至 10 ms DMA 块中点（`now - 5 ms`），消除移动与转弯时的点云拖影；瞬时仿真扫描保持 `dt=0` 零偏移。
+2. **正则化 3-DOF 点到线 ICP（`x, y, θ`）（`week4/Src/w4_maze.c`、`week4/Inc/w4_maze.h`）**：
+   - 借鉴 `NoeticMaze/App/algorithmBrain/Src/icp_core.c`，将原 2-DOF 平移 ICP 升级为**以当前车体位置为枢轴的 3-DOF 点到线 ICP**（双精度主元消元 + Tikhonov 阻尼 `damp_t=8.0, damp_r=12.0`），同步修正平移漂移（限幅 `±8 cm`）与累积航向漂移（限幅 `±0.25 rad` ≈ `±14.3°`），关键帧刷新收紧至 `0.16 m / 0.16 rad`，并将转向跳过门槛从 `0.035 rad` 放宽至 `0.14 rad`。
+   - 缓存 `tf_cos/tf_sin`，全模块（`trace`、命中标记、`plan`、`remaining_blocked`、`trail_record`、`apply_bump_stamp`、`report_goal_block`）统一通过刚体 SE(2) `odom_to_map` / `map_to_odom` 变换；`M`/`U` 帧上报车体局部偏移 `map_shift_x/y`。新增诊断只读接口 `W4Maze_IcpThetaRad()`。
+3. **低延迟 RLE 增量地图遥测 `U` 帧 + 前端真实物理尺寸 `imshow` 渲染（`week4/Src/w4_maze.c`、`pc/protocol.py`、`pc/monitor.py`、`README_PC.md`）**：
+   - 固件新增 576 B 紧凑增量队列（为墙体变化保留 64 槽高优先级配额），`W4Maze_Poll()` 改为行优先遍历，每 **25 ms** 通过 `U,<epoch>,<dx_mm>,<dy_mm>,<cell_mm>,<center>,<age_ms>,<row:col[+len]ch;...>` 游程编码推送本圈变化的墙格与自由格；原 50 ms `M` 整行轮询继续保留做丢包/重连自愈。
+   - 前端 `pc/protocol.py` 新增 `U` 帧严格解析校验；`pc/monitor.py` 的 `MapHistory` 同时支持 `M`/`U` 帧并维护增量 RGB 图像缓冲，将左图高开销且画肿墙体的 `scatter(s=16)` 替换为 **`imshow(..., origin='lower', interpolation='nearest', extent=...)`**，按严格 `5 cm` 物理网格渲染并提速至 20 FPS（`interval=50 ms`）。已用今日 18.3 MB 实车日志 `live_20261129_151802_566.bin` 离线验证渲染效果（`build/slam_viz_speed_opt/real_log_imshow.png`）。
+4. **控制与避障安全边界速度自适应（`week4/Src/w4_noetic_motion.c`、`week4/Src/w4_control.c`、`week4/Src/w4_maze.c`）**：
+   - `w4_noetic_motion.c`：新增非对称加减速斜坡（加速 `0.45 m/s²`、制动 `0.90 m/s²`）、速度自适应直道前瞻 `max(0.18, 0.10 + 0.55*v)`（入弯仍动态缩回 `0.11 m` 防切角）、速度自适应终点减速距离，以及 **前方 0.35~0.50 m 曲率预瞄降速**（直道允许提速，前方出现急弯 `>20°` 时提前平滑降回 `0.18 m/s`）。
+   - `w4_maze.c` 与 `w4_control.c`：`remaining_blocked()` 急停前瞻距离按 `max(0.32, 0.18 + 0.80*v)` 随速拉长；原始雷达近距护盾按 `front = max(0.14, 0.105 + 0.22*v)`、`flank = max(0.13, 0.105 + 0.15*v)` 缩放，高速（`>0.22 m/s`）消抖缩短为 `50 ms`。MAZE 默认巡航速度仍保持 `0.18 m/s`，仅在显式下发 `SPEED` 指令时才随 `cruise()` 放行至 `w4_config.max_v`。
+
+### 验证、构建与全片擦除烧录校验（2026-11-29 17:20）
+
+- **Cortex-M4 仿真回归**：全量 **15/15 组**（含 `navigation_maze` 新增阶段 20“3-DOF ICP 航向漂移修正”与阶段 21“直道拉长前瞻 + 弯前预减速”，共 21 阶段）全部通过；闭环最小净距 `board=0.248 m`、`poles=0.230 m`、`maze=0.180 m`（15.11 s 完赛）、`dynamic=0.191 m`，全程 `fault=0`。
+- **PC 回归与离线渲染**：**37/37 项** Python 测试通过（含 `U` 帧解析/越界拒绝、增量更新/残影擦除/RESET 屏障、`render_rgb` 与 `extent` 校验）；离线渲染验证图见 `build/slam_viz_speed_opt/imshow_preview.png` 与 `real_log_imshow.png`。
+- **ARM STM32F446RE 生产构建**：70 源文件通过，无新增警告；`text=121144`、`data=916`、**`bss=120232`**（较第 78 节净降 **2,360 B** SRAM，留有约 9.9 KiB SRAM 余量）。
+  - 固件输出：`codingday4_work/firmware_source/build/slam_viz_speed_opt/Week4_Integrated.hex`
+  - HEX SHA256：`d4ba380c2ca554232ecf4155448270fa0ba69b3daa144114ab14aaa93b9a6ae5`
+  - ELF SHA256：`5e850ae9e1f4047b0ef20aaf6f42bbe540a8b912d2fc9f94913c397d43618ccc`
+- **全片擦除烧录与独立读回校验（2026-11-29 17:20）**：
+  - 经用户明确要求完全覆盖之前有问题的板上代码，检测 ST-LINK SN `0674FF545155657067032031`（STM32F446xx，3.22–3.23 V）。
+  - 烧录前预检 TIM4/TIM12 PWM 为 0，并完整备份 524,288 字节原片上 Flash 至 `build/slam_viz_speed_opt/before_flash.bin`。
+  - 使用 `mode=UR reset=HWrst -e all -w ... -v -rst` 执行 **Mass Erase 全片擦除** + 烧录 + 校验 + 硬件复位，`Download verified successfully`。
+  - 独立 HOTPLUG 读回全部 524,288 字节至 `build/slam_viz_speed_opt/readback_20261129.bin`，逐字节比对全部 **122,060** 个有效 HEX 字节及剩余 **402,228** 个 `0xFF` 擦除字节，**差异 0**；读回确认 TIM4 (`0x40000834/0x40000838`) 与 TIM12 (`0x40001834/0x40001838`) 四路 PWM 比较寄存器全为 `0x00000000`。
+- **下一步实测**：按序完成雷达静止通流校验 → 50 cm 卷尺测距偏置核对 → 静态/手移 3-DOF ICP 与 `U` 帧流畅度验证 → 带动力实车联调与高速 `pwm_limit` 标定。
+
+## 80. 2026-11-29 雷达 50 cm / 100 cm 双点卷尺实测与 `+0.258 m` 径向偏置标定（已烧录校验）
+
+### 实测数据（[live_20261129_172249_514.bin](codingday4_work/firmware_source/logs/live_20261129_172249_514.bin)）
+
+- **50 cm 靶板（正前方 `±3°`，27 样本）**：实测中位数 **`756 mm`**（`755~757 mm`），偏差 **`+256 mm`**；跨全段墙面（`-72°..+44°`，`755~1850 mm`）直线垂直 RMS 误差由未补偿的 `37.08 mm` 降至 `4.56 mm`（拉直 8 倍）。
+- **100 cm 靶板（正前方 `±3°`，27 样本）**：实测中位数 **`1260 mm`**（`1256~1262 mm`），偏差 **`+260 mm`**；50→100 cm 增量 `504 mm`（比例误差 `< 0.8%`），确认为恒定加法径向偏置。
+- **标定值**：取两点均值 **`W4_LIDAR_RANGE_OFFSET_M = 0.258f`**（`258 mm`，两点残差仅 `±2 mm`）。
+- **系统实时性验证**：同份日志确认新版 `10 ms / 250 B` DMA 与增量 `U` 帧（3,218 帧）运行稳定，`W4Lidar` 最大耗时 `1.55 ms`、`W4Control` `0.083 ms`、`W4Path` `36.5 ms`，全部 7 任务 `deadline_misses = 0`。
+
+### 改动、构建与烧录校验（2026-11-29 17:34）
+
+- `week4/Src/w4_integration.c`：`App_OnLidarPoint()` 传给 `W4Maze_Point()` 保持原始距离（由其内部扣除 `W4_LIDAR_RANGE_OFFSET_M`），同时对 `P` 点云遥测帧扣除 `W4_LIDAR_RANGE_OFFSET_M * 1000`，使左图建图、近距护盾与右图点云一致反映真实物理距离。
+- `tools/build.py`：`--maze` 生产构建默认启用 `W4_LIDAR_RANGE_OFFSET_M=0.258f`（合成仿真测试仍保持 `0.0f`）。
+- **构建产物**：70 源文件零新增警告，37/37 PC 回归通过；`text=121192`、`data=916`、`bss=120232`。
+  - 输出：`codingday4_work/firmware_source/build/lidar_offset_258/Week4_Integrated.hex`
+  - HEX SHA256：`480c16076f93f9416a27b6fdb7056a4ccc671f4ec51e0a3cd39c08ea1fe91dcd`
+  - ELF SHA256：`c5431060d281587879a101cb5ca3ded33d9546ea41ee3242ccb64fe693a067cc`
+- **烧录与独立读回校验（2026-11-29 17:34）**：
+  - ST-LINK SN `0674FF545155657067032031`（STM32F446xx，3.23 V），`mode=UR reset=HWrst -w ... -v -rst` 烧录校验并复位成功（`Download verified successfully`）。
+  - 独立 HOTPLUG 读回全部 524,288 字节至 `build/lidar_offset_258/readback_20261129.bin`，逐字节核对 **122,108** 个有效 HEX 字节及剩余 **402,180** 个 `0xFF` 字节，**差异 0**；TIM4 (`0x40000834/0x40000838`) 与 TIM12 (`0x40001834/0x40001838`) 四路 PWM 比较寄存器全为 `0x00000000`。
+
+## 81. 2026-11-29 蓝牙 80 字节断连根因修复：BLE 降载 2 倍 + 消除 `U` 帧 `?` 闪烁（已烧录校验）
+
+### 故障取证（`live_20261129_172249_514.bin` 尾段、`173655_237.bin`、`173755_863.bin`）
+
+- 重连两次均在收到恰好 **80 字节（4×20 B BLE 通知）** 后断连并报 `BleakDeviceNotFoundError`；但板端固件实际正常、校准后 `P` 帧也已生效（如 `1032/1044 mm @ ±20° -> ~1.00 m`）。
+- 根因定位为两条叠加导致 BLE 透传速率超限（`~11–15 KB/s` 超过 BLE 4.x 模块 `~8–10 KB/s` 缓冲上限）：
+  1. 第 79 节将雷达 DMA 半块由 `50 ms` 缩到 `10 ms` 后，`w4_integration.c` 原 `10 ms` 限流意外将 `P` 帧蓝牙速率放大 **5 倍**（`20 Hz → 68–100 Hz`，多出 `+2.2 KB/s`）；
+  2. `w4_maze.c` 中 `vis_of(state)` 将未确认的单次候选命中 `state=2/3` 映射为 `'?'`，导致已探索 `.` 格每圈反复 `. → ? → .` 闪烁（108.9 s 内狂发 **2,700 个无用 `?` token**），静止时也持续刷屏 `U` 帧。
+
+### 修复、构建与烧录校验（2026-11-29 17:45）
+
+- `week4/Src/w4_integration.c`：`P` 帧蓝牙限流恢复为 **`50 ms`（20 Hz，`~0.54 KB/s`）**，板端 `W4Maze_Point()` 仍保持 10 ms DMA / 全量 5,000 点/s。
+- `week4/Src/w4_maze.c`：`vis_of()` 修正为 `state>=1 -> '.'` 且 `U` 帧永不发 `?` 闪烁，`U` 限流 `50 ms`（静止 0 流量），背景自愈 `M` 整行轮询由 `50 ms` 降为 **`100 ms`（10 Hz，`~2.35 KB/s`）**，总 BLE 带宽压至 **`~4.3–5.0 KB/s`**（降低超过 2 倍）。
+- `pc/monitor.py`：`MapHistory.clear()` 默认网格更新为 `5 cm / center=106`，消除未收帧前中央 `±2.45 m` 小灰块。
+- **验证与产物**：Cortex-M4 迷宫 Stage 9 通过、37/37 PC 回归通过、70 源文件零新增警告；`text=121208`、`data=916`、`bss=120232`。
+  - 输出：`codingday4_work/firmware_source/build/ble_rate_fix/Week4_Integrated.hex`
+  - HEX SHA256：`997248e19cb9858bc29739e260bc296092471146ef4c64c8a8c75d3a36e50d08`
+  - ELF SHA256：`5620f0a8638af80989579eab41659211aa5c980aa2d021f4d3f69d3aa7ca7ce8`
+- **烧录与独立读回校验（2026-11-29 17:45）**：
+  - ST-LINK SN `0674FF545155657067032031`（STM32F446xx，3.22–3.23 V），`mode=UR reset=HWrst -w ... -v -rst` 烧录校验并复位成功（`Download verified successfully`）。
+  - 独立 HOTPLUG 读回全部 524,288 字节至 `build/ble_rate_fix/readback_20261129.bin`，逐字节核对 **122,124** 个有效 HEX 字节及剩余 **402,164** 个 `0xFF` 字节，**差异 0**；TIM4 (`0x40000834/0x40000838`) 与 TIM12 (`0x40001834/0x40001838`) 四路 PWM 比较寄存器全为 `0x00000000`。

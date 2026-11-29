@@ -47,9 +47,47 @@ static volatile uint32_t route_seq;
 static uint8_t grid[MAX_MAP_BYTES];
 static ServerMap planner_map={grid,CELL_M,WIDTH};
 static uint8_t changed_rows[(WIDTH+7)/8];
-static float offset_x,offset_y;
+static float offset_x,offset_y,offset_theta;
+static float tf_cos=1.0f,tf_sin=0.0f;
+static float map_shift_x,map_shift_y;
+static volatile float track_speed_mps;
 static bool occupied(int i) { return map_state(&planner_map,i)>=4; }
 static bool observed_free(int i) { return map_state(&planner_map,i)==1; }
+static uint8_t vis_of(unsigned st) { return st>=4U?2U:(st>=1U?1U:0U); }
+static char vis_char(uint8_t v) { return v==2U?'#':v==1U?'.':'?'; }
+
+/* Compact incremental map-diff queue (576 B) for low-latency 10 Hz PC updates. */
+enum { DIFF_CAP=192, DIFF_WALL_RESERVE=64 };
+typedef struct { uint8_t row,col,vis; } MapDiff;
+static MapDiff diff_buf[DIFF_CAP];
+static unsigned diff_head,diff_count;
+static void diff_clear(void) { diff_head=0; diff_count=0; }
+static void diff_push(uint8_t row,uint8_t col,uint8_t vis,bool wall_change) {
+    unsigned limit=wall_change?DIFF_CAP:(DIFF_CAP-DIFF_WALL_RESERVE);
+    if(diff_count>=limit) return;
+    unsigned idx=(diff_head+diff_count)%DIFF_CAP;
+    diff_buf[idx]=(MapDiff){row,col,vis};
+    ++diff_count;
+}
+static void set_icp_tf(float ox,float oy,float th) {
+    offset_x=ox; offset_y=oy; offset_theta=th;
+    tf_cos=cosf(th); tf_sin=sinf(th);
+}
+static void odom_to_map(float ox,float oy,float *mx,float *my) {
+    *mx=tf_cos*ox-tf_sin*oy+offset_x;
+    *my=tf_sin*ox+tf_cos*oy+offset_y;
+}
+static void map_to_odom(float mx,float my,float *ox,float *oy) {
+    float dx=mx-offset_x, dy=my-offset_y;
+    *ox=tf_cos*dx+tf_sin*dy;
+    *oy=-tf_sin*dx+tf_cos*dy;
+}
+static void update_map_shift(const W4Pose *p) {
+    float mx,my;
+    odom_to_map(p->x_m,p->y_m,&mx,&my);
+    map_shift_x=mx-p->x_m;
+    map_shift_y=my-p->y_m;
+}
 PlannerMemoryPool g_mem_pool;
 /* Two transient bits/cell, overlaid with A* nodes between searches. */
 #define scan_flags ((uint8_t *)w4_planner_nodes)
@@ -67,7 +105,6 @@ static const char *plan_failure="NO_ROUTE";
 static volatile unsigned route_index;
 static Point2D track_aim;
 static bool aim_valid;
-static float route_offset_x,route_offset_y;
 static unsigned route_number;
 
 /* Real-time 4-sector proximity from raw LiDAR scans (2nd-nearest point per
@@ -112,6 +149,7 @@ bool W4Maze_FinalLeg(void) { return final_leg; }
 void W4Maze_RequestReplan(void) { need_leg=true; }
 bool W4Maze_GoalClamped(void) { return goal_clamped; }
 unsigned W4Maze_TrailCount(void) { return trail_len; }
+float W4Maze_IcpThetaRad(void) { return offset_theta; }
 
 static void prox_clear(ProxAccum *a,uint32_t ep) {
     for(unsigned s=0;s<4;++s) { a->min1[s]=9.99f; a->min2[s]=9.99f; }
@@ -161,10 +199,20 @@ static void trail_record(float x_m,float y_m) {
     /* Mark the robot's traversed 3x3 footprint (15x15 cm) as observed free
        (unless confirmed wall) so fine 5 cm grids never leave '?' pinholes
        along the return corridor back to (0,0). */
-    int cx=coordinate(x_m+offset_x), cy=coordinate(y_m+offset_y);
+    float mx,my;
+    odom_to_map(x_m,y_m,&mx,&my);
+    int cx=coordinate(mx), cy=coordinate(my);
     for(int dx=-1;dx<=1;++dx) for(int dy=-1;dy<=1;++dy) {
         int ci=cell(cx+dx,cy+dy);
-        if(ci>=0 && !occupied(ci)) map_set_state(&planner_map,ci,1);
+        if(ci>=0 && !occupied(ci)) {
+            unsigned prev_st=map_state(&planner_map,ci);
+            map_set_state(&planner_map,ci,1);
+            if(vis_of(prev_st)!=1U) {
+                unsigned r=(unsigned)(cy+dy), c=(unsigned)(cx+dx);
+                changed_rows[r/8]|=(uint8_t)(1U<<(r%8));
+                diff_push((uint8_t)r,(uint8_t)c,1U,false);
+            }
+        }
     }
     if(trail_len==0) trail_reset();
     int32_t xm=lroundf(x_m*1000.0f), ym=lroundf(y_m*1000.0f);
@@ -208,6 +256,9 @@ static void scan_clear(Scan *s,uint32_t ep) {
 }
 void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now) {
     static uint32_t scan_start;
+    static W4Pose deskew_prev;
+    static float deskew_vx,deskew_vy;
+    static bool have_deskew;
     if(start) {
         if(synchronized && accumulating.epoch==epoch && accumulating.count>=24 &&
            now-scan_start<=600U) {
@@ -253,10 +304,45 @@ void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now)
     if(ray_valid(r)) return;
     W4Pose p;
     if(!W4Pose_GetSnapshot(&p)||!p.valid||now-p.stamp_ms>200) return;
-    float a=p.theta_rad+W4_C1_ANGLE_SIGN*angle*(W4_PI/180.0f);
-    float c=cosf(p.theta_rad),s=sinf(p.theta_rad);
-    float ox=p.x_m+c*W4_C1_FORWARD_OFFSET_M-s*W4_C1_LEFT_OFFSET_M;
-    float oy=p.y_m+s*W4_C1_FORWARD_OFFSET_M+c*W4_C1_LEFT_OFFSET_M;
+    /* Track world velocity from consecutive 100 Hz pose snapshots for motion deskew. */
+    if(!have_deskew || p.stamp_ms!=deskew_prev.stamp_ms) {
+        uint32_t dt_ms=p.stamp_ms-deskew_prev.stamp_ms;
+        if(have_deskew && dt_ms>0U && dt_ms<=50U) {
+            float inv_dt=1000.0f/(float)dt_ms;
+            float vx=(p.x_m-deskew_prev.x_m)*inv_dt;
+            float vy=(p.y_m-deskew_prev.y_m)*inv_dt;
+            if(hypotf(vx,vy)<=1.5f) { deskew_vx=vx; deskew_vy=vy; }
+            else { deskew_vx=0.0f; deskew_vy=0.0f; }
+        } else {
+            deskew_vx=0.0f; deskew_vy=0.0f;
+        }
+        deskew_prev=p;
+        have_deskew=true;
+    }
+    /* Motion deskew: when points arrive across a real multi-ms scan (now > scan_start),
+       extrapolate pose from p.stamp_ms to the 10 ms DMA half-block midpoint (now - 5 ms)
+       using odometry velocity and calibrated gyro yaw rate. Instantaneous synthetic
+       scans (now == scan_start) keep dt_s = 0. */
+    float px=p.x_m, py=p.y_m, pth=p.theta_rad;
+    if(now>scan_start && now-p.stamp_ms<=25U) {
+        int32_t age_ms=(int32_t)(now-p.stamp_ms)-5;
+        float dt_s=(float)age_ms*0.001f;
+        if(dt_s<-0.005f) dt_s=-0.005f;
+        if(dt_s>0.015f) dt_s=0.015f;
+        float wz=0.0f;
+        W4ImuSample imu;
+        if(W4Imu_GetSnapshot(&imu) && imu.valid && imu.calibrated &&
+           now-imu.stamp_ms<=50U && isfinite(imu.gz_rad_s)) {
+            wz=imu.gz_rad_s*w4_config.imu_sign;
+        }
+        pth=W4Wrap(pth+wz*dt_s);
+        px+=deskew_vx*dt_s;
+        py+=deskew_vy*dt_s;
+    }
+    float a=pth+W4_C1_ANGLE_SIGN*angle*(W4_PI/180.0f);
+    float c=cosf(pth),s=sinf(pth);
+    float ox=px+c*W4_C1_FORWARD_OFFSET_M-s*W4_C1_LEFT_OFFSET_M;
+    float oy=py+s*W4_C1_FORWARD_OFFSET_M+c*W4_C1_LEFT_OFFSET_M;
     float x=ox+distance*cosf(a), y=oy+distance*sinf(a);
     if(fabsf(ox)>30.0f || fabsf(oy)>30.0f || fabsf(x)>30.0f || fabsf(y)>30.0f) return;
     r->ox_mm=(int16_t)lroundf(ox*1000.0f);
@@ -267,42 +353,87 @@ void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now)
     ++accumulating.count;
 }
 
-/* Normal-projected (point-to-line) translation ICP with Tikhonov damping,
-   ZUPT, and turn guard. Damping prevents corridor-axis runaway drift. */
+static bool solve3x3_damped(const float a_in[3][3],const float b_in[3],float out[3]) {
+    double m[3][4];
+    for(int i=0;i<3;++i) {
+        for(int j=0;j<3;++j) m[i][j]=(double)a_in[i][j];
+        m[i][3]=(double)b_in[i];
+    }
+    for(int i=0;i<3;++i) {
+        int piv=i;
+        for(int j=i+1;j<3;++j)
+            if(fabs(m[j][i])>fabs(m[piv][i])) piv=j;
+        if(fabs(m[piv][i])<1e-7) return false;
+        if(piv!=i) {
+            for(int k=i;k<4;++k) {
+                double tmp=m[i][k]; m[i][k]=m[piv][k]; m[piv][k]=tmp;
+            }
+        }
+        for(int j=i+1;j<3;++j) {
+            double f=m[j][i]/m[i][i];
+            for(int k=i;k<4;++k) m[j][k]-=f*m[i][k];
+        }
+    }
+    for(int i=2;i>=0;--i) {
+        double s=m[i][3];
+        for(int j=i+1;j<3;++j) s-=m[i][j]*(double)out[j];
+        out[i]=(float)(s/m[i][i]);
+        if(!isfinite(out[i])) return false;
+    }
+    return true;
+}
+
+/* Regularized 3-DOF (x, y, theta) point-to-line ICP pivoted around the robot's
+   current position, inspired by NoeticMaze icp_core.c. Corrects both wheel slip
+   and accumulated heading drift so walls stay single-cell crisp after turns. */
 static void register_scan(const W4Pose *p) {
     if(!reference_count) {
         for(unsigned j=0;j<BEAMS;++j) if(ray_valid(&working.ray[j]) && ray_hit(&working,j)) {
+            float mx,my;
+            odom_to_map(working.ray[j].x_mm*0.001f,working.ray[j].y_mm*0.001f,&mx,&my);
             PointMm *r=&reference[reference_count++];
-            r->x_mm=(int16_t)lroundf(working.ray[j].x_mm+offset_x*1000.0f);
-            r->y_mm=(int16_t)lroundf(working.ray[j].y_mm+offset_y*1000.0f);
+            r->x_mm=(int16_t)lroundf(mx*1000.0f);
+            r->y_mm=(int16_t)lroundf(my*1000.0f);
         }
         ref_x=prev_scan_x=p->x_m; ref_y=prev_scan_y=p->y_m;
         ref_heading=prev_scan_heading=p->theta_rad;
         have_prev_scan_pose=reference_count>0;
+        update_map_shift(p);
         return;
     }
     if(have_prev_scan_pose) {
         float step_d=hypotf(p->x_m-prev_scan_x,p->y_m-prev_scan_y);
         float step_a=fabsf(W4Wrap(p->theta_rad-prev_scan_heading));
         prev_scan_x=p->x_m; prev_scan_y=p->y_m; prev_scan_heading=p->theta_rad;
-        if((step_d<0.003f && step_a<0.006f) || step_a>0.035f) return;
+        if((step_d<0.002f && step_a<0.004f) || step_a>0.14f || step_d>0.15f) {
+            update_map_shift(p);
+            return;
+        }
     } else {
         prev_scan_x=p->x_m; prev_scan_y=p->y_m; prev_scan_heading=p->theta_rad;
         have_prev_scan_pose=true;
     }
-    float tx=offset_x,ty=offset_y;
+    float tx=offset_x,ty=offset_y,tt=offset_theta;
+    float rx0=p->x_m, ry0=p->y_m;
+    float old_cx,old_cy;
+    odom_to_map(rx0,ry0,&old_cx,&old_cy);
     unsigned k_step=reference_count>120U?2U:1U;
-    for(unsigned iteration=0;iteration<3 && reference_count>=20;++iteration) {
-        float a00=0,a01=0,a11=0,b0=0,b1=0;
+    for(unsigned iteration=0;iteration<4 && reference_count>=20;++iteration) {
+        float A[3][3]={{0}};
+        float B[3]={0};
         unsigned pairs=0;
+        float ct=cosf(tt), st=sinf(tt);
+        float cx=ct*rx0-st*ry0+tx, cy=st*rx0+ct*ry0+ty;
         for(unsigned j=0;j<BEAMS;++j) {
             Ray *r=&working.ray[j];
             if(!ray_valid(r) || !ray_hit(&working,j)) continue;
-            float x=r->x_mm*0.001f+tx, y=r->y_mm*0.001f+ty, best=0.07f*0.07f;
+            float ox=r->x_mm*0.001f, oy=r->y_mm*0.001f;
+            float qx=ct*ox-st*oy+tx, qy=st*ox+ct*oy+ty;
+            float best=0.09f*0.09f;
             int best_k=-1;
             for(unsigned k=0;k<reference_count;k+=k_step) {
                 float rx=reference[k].x_mm*0.001f, ry=reference[k].y_mm*0.001f;
-                float ex=rx-x, ey=ry-y, d=ex*ex+ey*ey;
+                float ex=rx-qx, ey=ry-qy, d=ex*ex+ey*ey;
                 if(d<best) { best=d; best_k=(int)k; }
             }
             if(best_k<0) continue;
@@ -313,33 +444,52 @@ static void register_scan(const W4Pose *p) {
             float wlen=hypotf(wx,wy);
             if(k0==k1 || wlen<0.02f || wlen>0.35f) continue;
             float nx=-wy/wlen, ny=wx/wlen;
-            float err=(reference[best_k].x_mm*0.001f-x)*nx + (reference[best_k].y_mm*0.001f-y)*ny;
-            a00+=nx*nx; a01+=nx*ny; a11+=ny*ny;
-            b0+=nx*err; b1+=ny*err;
+            float relx=qx-cx, rely=qy-cy;
+            float row[3]={nx,ny,relx*ny-rely*nx};
+            float err=(reference[best_k].x_mm*0.001f-qx)*nx + (reference[best_k].y_mm*0.001f-qy)*ny;
+            for(int rr=0;rr<3;++rr) {
+                for(int cc=rr;cc<3;++cc) A[rr][cc]+=row[rr]*row[cc];
+                B[rr]+=row[rr]*err;
+            }
             ++pairs;
         }
-        /* Tikhonov damping suppresses corridor-axis runaway when only parallel
-           walls are visible (one small eigenvalue of the 2x2 normal matrix). */
-        if(pairs<16 || (a00+a11)<12.0f) break;
-        const float damp=8.0f;
-        float r00=a00+damp, r11=a11+damp;
-        float rdet=r00*r11-a01*a01;
-        if(rdet<1.0f) break;
-        float dtx=(r11*b0-a01*b1)/rdet;
-        float dty=(r00*b1-a01*b0)/rdet;
-        tx+=0.5f*dtx; ty+=0.5f*dty;
+        if(pairs<16 || (A[0][0]+A[1][1])<12.0f) break;
+        A[1][0]=A[0][1]; A[2][0]=A[0][2]; A[2][1]=A[1][2];
+        /* Tikhonov damping suppresses corridor-axis slide and open-room spin. */
+        A[0][0]+=8.0f; A[1][1]+=8.0f; A[2][2]+=12.0f;
+        float delta[3]={0};
+        if(!solve3x3_damped(A,B,delta)) break;
+        float dtx=fmaxf(-0.025f,fminf(0.025f,0.55f*delta[0]));
+        float dty=fmaxf(-0.025f,fminf(0.025f,0.55f*delta[1]));
+        float dtt=fmaxf(-0.025f,fminf(0.025f,0.55f*delta[2]));
+        float new_tt=W4Wrap(tt+dtt);
+        float ncx=cx+dtx, ncy=cy+dty;
+        float nct=cosf(new_tt), nst=sinf(new_tt);
+        tx=ncx-(nct*rx0-nst*ry0);
+        ty=ncy-(nst*rx0+nct*ry0);
+        tt=new_tt;
+        if(dtx*dtx+dty*dty<1e-7f && fabsf(dtt)<2e-4f) break;
     }
-    if(hypotf(tx-offset_x,ty-offset_y)<=0.020f) {
-        offset_x=fmaxf(-0.03f,fminf(0.03f,tx));
-        offset_y=fmaxf(-0.03f,fminf(0.03f,ty));
+    float nct=cosf(tt), nst=sinf(tt);
+    float new_cx=nct*rx0-nst*ry0+tx, new_cy=nst*rx0+nct*ry0+ty;
+    if(hypotf(new_cx-old_cx,new_cy-old_cy)<=0.030f &&
+       fabsf(W4Wrap(tt-offset_theta))<=0.035f) {
+        float clamped_th=fmaxf(-0.25f,fminf(0.25f,tt));
+        float sx=fmaxf(-0.08f,fminf(0.08f,new_cx-rx0));
+        float sy=fmaxf(-0.08f,fminf(0.08f,new_cy-ry0));
+        float fct=cosf(clamped_th), fst=sinf(clamped_th);
+        set_icp_tf((rx0+sx)-(fct*rx0-fst*ry0), (ry0+sy)-(fst*rx0+fct*ry0), clamped_th);
     }
-    if(hypotf(p->x_m-ref_x,p->y_m-ref_y)>0.24f ||
-       fabsf(W4Wrap(p->theta_rad-ref_heading))>0.45f) {
+    update_map_shift(p);
+    if(hypotf(p->x_m-ref_x,p->y_m-ref_y)>0.16f ||
+       fabsf(W4Wrap(p->theta_rad-ref_heading))>0.16f) {
         reference_count=0;
         for(unsigned j=0;j<BEAMS;++j) if(ray_valid(&working.ray[j]) && ray_hit(&working,j)) {
+            float mx,my;
+            odom_to_map(working.ray[j].x_mm*0.001f,working.ray[j].y_mm*0.001f,&mx,&my);
             PointMm *r=&reference[reference_count++];
-            r->x_mm=(int16_t)lroundf(working.ray[j].x_mm+offset_x*1000.0f);
-            r->y_mm=(int16_t)lroundf(working.ray[j].y_mm+offset_y*1000.0f);
+            r->x_mm=(int16_t)lroundf(mx*1000.0f);
+            r->y_mm=(int16_t)lroundf(my*1000.0f);
         }
         ref_x=p->x_m; ref_y=p->y_m; ref_heading=p->theta_rad;
     }
@@ -348,11 +498,12 @@ static void register_scan(const W4Pose *p) {
 static void trace(const Scan *s,unsigned bin) {
     const Ray *r=&s->ray[bin];
     if(!ray_valid(r) || (r->ox_mm==r->x_mm && r->oy_mm==r->y_mm)) return;
-    float rox=r->ox_mm*0.001f, roy=r->oy_mm*0.001f;
-    float rx_end=r->x_mm*0.001f, ry_end=r->y_mm*0.001f;
+    float rox,roy,rx_end,ry_end;
+    odom_to_map(r->ox_mm*0.001f,r->oy_mm*0.001f,&rox,&roy);
+    odom_to_map(r->x_mm*0.001f,r->y_mm*0.001f,&rx_end,&ry_end);
     bool hit=ray_hit(s,bin);
-    int x=coordinate(rox+offset_x),y=coordinate(roy+offset_y);
-    int ex=coordinate(rx_end+offset_x),ey=coordinate(ry_end+offset_y);
+    int x=coordinate(rox),y=coordinate(roy);
+    int ex=coordinate(rx_end),ey=coordinate(ry_end);
     int span_sq=(ex-x)*(ex-x)+(ey-y)*(ey-y);
     bool near_ray=!hit || span_sq<=(int)(1.5f/CELL_M)*(int)(1.5f/CELL_M);
     float vx=rx_end-rox,vy=ry_end-roy,ray_sq=vx*vx+vy*vy;
@@ -361,14 +512,18 @@ static void trace(const Scan *s,unsigned bin) {
         int i=cell(x,y);
         if(i<0) break;
         if(x==ex && y==ey) break;
-        if(map_state(&planner_map,i)==0) map_set_state(&planner_map,i,1);
+        if(map_state(&planner_map,i)==0) {
+            map_set_state(&planner_map,i,1);
+            changed_rows[(unsigned)y/8]|=(uint8_t)(1U<<((unsigned)y%8));
+            diff_push((uint8_t)y,(uint8_t)x,1U,false);
+        }
         bool clear=near_ray || abs(x-ex)>1 || abs(y-ey)>1;
         if(!clear) {
             /* Clear an adjacent foreground ghost layer when the ray crosses
                near its centre (|cross| < 0.40 cell) and continues >=0.70 cell
                beyond the centre. Grazing corners keep protection; hits win. */
-            float rx=rx_end+offset_x-(x-CENTER)*CELL_M;
-            float ry=ry_end+offset_y-(y-CENTER)*CELL_M;
+            float rx=rx_end-(x-CENTER)*CELL_M;
+            float ry=ry_end-(y-CENTER)*CELL_M;
             float along=rx*vx+ry*vy,cross=rx*vy-ry*vx;
             float unit=CELL_M*CELL_M*ray_sq;
             clear=along>0 && along*along>0.49f*unit && cross*cross<0.16f*unit;
@@ -386,7 +541,9 @@ static void publish_row(uint32_t version) {
     static unsigned priority_cursor;
     static bool priority_turn;
     uint32_t now=W4Port_Millis();
-    if(now-sent<50U) return;
+    /* 100 ms (10 Hz) background row sweep halves BLE bandwidth while 'U' frames
+       deliver live wall/floor changes in <=50 ms. */
+    if(now-sent<100U) return;
     unsigned selected=row;
     /* New walls get priority; alternate with a full sweep so dropped rows and
        reconnects are repaired even while new walls are being discovered. */
@@ -404,13 +561,56 @@ static void publish_row(uint32_t version) {
        stale scan usable by the controller or appear live on the PC. */
     uint32_t age=fresh && scan_epoch==version ? now-last_scan : UINT32_MAX;
     int len=snprintf(line,sizeof line,"M,%lu,%u,%ld,%ld,%u,%u,%lu,%s\n",
-        (unsigned long)version,selected,lroundf(offset_x*1000),lroundf(offset_y*1000),
+        (unsigned long)version,selected,lroundf(map_shift_x*1000),lroundf(map_shift_y*1000),
         (unsigned)lroundf(CELL_M*1000),CENTER,(unsigned long)age,cells);
     if(len>0 && len<(int)sizeof line && W4Telemetry_SubmitLine(line,(uint16_t)len)) {
         changed_rows[selected/8]&=(uint8_t)~(1U<<(selected%8));
         if(selected==row) row=(row+1)%WIDTH;
         priority_cursor=(selected+1)%WIDTH;
         priority_turn=!priority_turn;
+    }
+    sent=now;
+}
+/* Publish compact RLE incremental map updates ('U' frames) every 25 ms so the
+   PC frontend reflects newly discovered walls and eroded ghosts at ~10 Hz
+   instead of waiting seconds for full 213-row 'M' sweeps. */
+static void publish_diff(uint32_t version) {
+    static uint32_t sent;
+    if(diff_count==0U) return;
+    uint32_t now=W4Port_Millis();
+    if(now-sent<50U) return;
+    uint32_t age=fresh && scan_epoch==version ? now-last_scan : UINT32_MAX;
+    char line[288];
+    int pos=snprintf(line,sizeof line,"U,%lu,%ld,%ld,%u,%u,%lu,",
+        (unsigned long)version,lroundf(map_shift_x*1000),lroundf(map_shift_y*1000),
+        (unsigned)lroundf(CELL_M*1000),CENTER,(unsigned long)age);
+    if(pos<=0 || pos>=(int)sizeof line-20) return;
+    unsigned consumed=0;
+    unsigned tokens=0;
+    while(consumed<diff_count) {
+        MapDiff first=diff_buf[(diff_head+consumed)%DIFF_CAP];
+        unsigned run=1;
+        while(consumed+run<diff_count) {
+            MapDiff next=diff_buf[(diff_head+consumed+run)%DIFF_CAP];
+            if(next.row!=first.row || next.vis!=first.vis || next.col!=first.col+run) break;
+            ++run;
+        }
+        char tok[20];
+        int tlen=(run>1U)
+            ? snprintf(tok,sizeof tok,"%s%u:%u+%u%c",tokens?";":"",(unsigned)first.row,(unsigned)first.col,run,vis_char(first.vis))
+            : snprintf(tok,sizeof tok,"%s%u:%u%c",tokens?";":"",(unsigned)first.row,(unsigned)first.col,vis_char(first.vis));
+        if(tlen<=0 || pos+tlen+2>=(int)sizeof line) break;
+        memcpy(line+pos,tok,(size_t)tlen);
+        pos+=tlen;
+        consumed+=run;
+        ++tokens;
+    }
+    if(consumed==0U) return;
+    line[pos++]='\n';
+    line[pos]=0;
+    if(W4Telemetry_SubmitLine(line,(uint16_t)pos)) {
+        diff_head=(diff_head+consumed)%DIFF_CAP;
+        diff_count-=consumed;
     }
     sent=now;
 }
@@ -554,14 +754,11 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
     if(length<2 || !route_safe(cand,(unsigned)length,is_return,start_grazing)) {
         plan_failure="PATH_COLLISION"; return false;
     }
-    route_offset_x=offset_x; route_offset_y=offset_y;
     for(int i=0;i<length;++i) {
-        raw_path[i].x=cand[i].x-(planner_origin+route_offset_x);
-        raw_path[i].y=cand[i].y-(planner_origin+route_offset_y);
+        map_to_odom(cand[i].x-planner_origin,cand[i].y-planner_origin,&raw_path[i].x,&raw_path[i].y);
     }
     goal_clamped=clamped;
-    clamped_goal_x=effective_goal.x-(planner_origin+route_offset_x);
-    clamped_goal_y=effective_goal.y-(planner_origin+route_offset_y);
+    map_to_odom(effective_goal.x-planner_origin,effective_goal.y-planner_origin,&clamped_goal_x,&clamped_goal_y);
     commit_route(raw_path,(unsigned)length);
     return true;
 }
@@ -617,6 +814,7 @@ W4NoeticCommand W4Maze_Track(const W4Pose *pose,float speed,float dt) {
     W4NoeticCommand cmd=W4Noetic_Step(pose,speed,dt);
     uint32_t key=W4Port_Lock();
     track_aim=cmd.lookahead; aim_valid=cmd.valid; route_index=cmd.index;
+    track_speed_mps=cmd.valid?fabsf(cmd.v):0.0f;
     W4Port_Unlock(key);
     return cmd;
 }
@@ -629,39 +827,65 @@ static bool remaining_blocked(const W4Pose *pose,bool *near_block) {
     *near_block=false;
     uint32_t key=W4Port_Lock();
     unsigned first=route_index+1;
+    float v_now=track_speed_mps;
     W4Port_Unlock(key);
-    Point2D a={pose->x_m+offset_x,pose->y_m+offset_y};
+    /* Speed-adaptive immediate-stop horizon: 0.32 m at 0.18 m/s, ~0.46 m at 0.35 m/s. */
+    float near_thresh=fmaxf(0.32f,0.18f+0.80f*v_now);
+    float ax,ay,gx_end,gy_end;
+    odom_to_map(pose->x_m,pose->y_m,&ax,&ay);
+    odom_to_map(route[route_len-1].x,route[route_len-1].y,&gx_end,&gy_end);
+    Point2D a={ax,ay};
+    Point2D start_pt={ax+planner_origin,ay+planner_origin};
+    bool start_tight=check_collision(&planner_map,start_pt,PATH_CLEARANCE_RADIUS,false);
+    bool start_grazing=start_tight && check_collision(&planner_map,start_pt,PHYSICAL_RADIUS,false);
+    bool any_soft_block=false;
     float checked=0.0f;
-    float check_horizon=returning_mode?3.0f:1.20f;
+    float check_horizon=returning_mode?3.0f:fmaxf(1.20f,near_thresh+0.80f);
     for(unsigned i=first;i<route_len;++i) {
-        Point2D b={route[i].x+offset_x,route[i].y+offset_y};
+        float bx,by;
+        odom_to_map(route[i].x,route[i].y,&bx,&by);
+        Point2D b={bx,by};
         float length=hypotf(b.x-a.x,b.y-a.y);
         int steps=1+(int)ceilf(length/0.025f);
         for(int j=0;j<=steps;++j) {
             float f=(float)j/steps;
             float dist=checked+f*length;
             if(dist>check_horizon) break;
-            int index=index_at(a.x+f*(b.x-a.x),a.y+f*(b.y-a.y));
-            Point2D sample={a.x+f*(b.x-a.x)+planner_origin,
-                            a.y+f*(b.y-a.y)+planner_origin};
-            float end_dist=hypotf(sample.x-planner_origin-(route[route_len-1].x+offset_x),
-                                  sample.y-planner_origin-(route[route_len-1].y+offset_y));
-            float clearance=end_dist<0.10f?PHYSICAL_RADIUS:PATH_CLEARANCE_RADIUS;
-            if(index<0 || check_collision(&planner_map,sample,clearance,false)) {
-                if(dist<0.32f) *near_block=true;
+            float sx=a.x+f*(b.x-a.x), sy=a.y+f*(b.y-a.y);
+            int index=index_at(sx,sy);
+            Point2D sample={sx+planner_origin,sy+planner_origin};
+            float end_dist=hypotf(sx-gx_end,sy-gy_end);
+            if(index<0) {
+                if(dist<near_thresh) *near_block=true;
                 return true;
             }
-            if(returning_mode && !route_is_trail_fallback && !observed_free(index)) return true;
+            /* Immediate stop (near_block) must match plan()/route_safe()'s
+               PHYSICAL_RADIUS + 0.25 m start-escape grace so a valid escape
+               route cannot immediately livelock itself on the next LiDAR scan. */
+            if(!(start_grazing && dist<0.25f) &&
+               check_collision(&planner_map,sample,PHYSICAL_RADIUS,false)) {
+                if(dist<near_thresh) *near_block=true;
+                return true;
+            }
+            /* Soft margin (15.0..17.5 cm) requests background replanning only
+               without halting motors, and skips the first 0.25 m when already tight. */
+            if(end_dist>=0.10f && !(start_tight && dist<0.25f) &&
+               check_collision(&planner_map,sample,PATH_CLEARANCE_RADIUS,false)) {
+                any_soft_block=true;
+            }
+            if(returning_mode && !route_is_trail_fallback && !observed_free(index))
+                any_soft_block=true;
         }
         checked+=length; a=b;
         if(checked>=check_horizon) break;
     }
-    return false;
+    return any_soft_block;
 }
 /* Evidence for the next real run: distinguish occupied goal from clearance
    and retain the actual ICP-corrected endpoint and nearest blocking wall. */
 static void report_goal_block(const W4NavSnapshot *n,uint32_t now) {
-    float gx=n->target_x+offset_x,gy=n->target_y+offset_y;
+    float gx,gy;
+    odom_to_map(n->target_x,n->target_y,&gx,&gy);
     int cx=coordinate(gx),cy=coordinate(gy),bx=0,by=0;
     float nearest=1e9f;
     for(int x=cx-5;x<=cx+5;++x) for(int y=cy-5;y<=cy+5;++y) {
@@ -683,13 +907,16 @@ static void report_goal_block(const W4NavSnapshot *n,uint32_t now) {
    Uses state=5 (2 clean pass-through scans to clear) and never stamps within
    8 cm of the robot's current pose so START_BLOCKED cannot be self-inflicted. */
 static void apply_bump_stamp(float cur_x,float cur_y,float bx,float by,float bth,int8_t side) {
-    float fx=cosf(bth), fy=sinf(bth);
+    float bth_map=bth+offset_theta;
+    float fx=cosf(bth_map), fy=sinf(bth_map);
     float lx=-fy, ly=fx;
     float fwd=(side==0)?0.13f:0.11f;
     float lat=(side<0)?0.09f:(side>0)?-0.09f:0.0f;
-    float cx_m=bx+fx*fwd+lx*lat+offset_x;
-    float cy_m=by+fy*fwd+ly*lat+offset_y;
-    float px_m=cur_x+offset_x, py_m=cur_y+offset_y;
+    float bx_m,by_m,px_m,py_m;
+    odom_to_map(bx,by,&bx_m,&by_m);
+    odom_to_map(cur_x,cur_y,&px_m,&py_m);
+    float cx_m=bx_m+fx*fwd+lx*lat;
+    float cy_m=by_m+fy*fwd+ly*lat;
     const float offsets[2][2]={{0.0f,0.0f},{0.05f,0.0f}};
     for(unsigned k=0;k<2;++k) {
         float wx=cx_m+fx*offsets[k][0]+lx*offsets[k][1];
@@ -701,8 +928,10 @@ static void apply_bump_stamp(float cur_x,float cur_y,float bx,float by,float bth
         if(st<5U) {
             map_set_state(&planner_map,idx,5U);
             if(st<4U) {
+                unsigned col=(unsigned)idx/WIDTH;
                 unsigned row=(unsigned)idx%WIDTH;
                 changed_rows[row/8]|=(uint8_t)(1U<<(row%8));
+                diff_push((uint8_t)row,(uint8_t)col,2U,true);
             }
         }
     }
@@ -720,7 +949,11 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     if(map_epoch!=version) {
         memset(grid,0,sizeof grid);
         memset(changed_rows,0,sizeof changed_rows);
-        offset_x=offset_y=0; reference_count=0; have_prev_scan_pose=false; map_epoch=version;
+        diff_clear();
+        set_icp_tf(0.0f,0.0f,0.0f);
+        map_shift_x=map_shift_y=0;
+        track_speed_mps=0;
+        reference_count=0; have_prev_scan_pose=false; map_epoch=version;
         previous_len=0; route_ready=false; route_is_trail_fallback=false; aim_valid=false;
         immediate_blocked=false; blocked_streak=0; goal_clamped=false;
         trail_reset();
@@ -744,24 +977,34 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
            - occluded walls (neither hit nor passed through) stay '#' forever. */
         for(unsigned j=0;j<BEAMS;++j) if(ray_valid(&working.ray[j]) && ray_hit(&working,j)) {
             const Ray *ray=&working.ray[j];
-            int i=index_at(ray->x_mm*0.001f+offset_x,ray->y_mm*0.001f+offset_y);
+            float mx,my;
+            odom_to_map(ray->x_mm*0.001f,ray->y_mm*0.001f,&mx,&my);
+            int i=index_at(mx,my);
             if(i<0) continue;
             scan_mark(i,2);
         }
-        for(int i=0;i<CELLS;++i) {
-            unsigned state=map_state(&planner_map,i),next=state;
-            unsigned flags=(scan_flags[i/4]>>((i%4)*2))&3U;
-            if(flags&2U) next=state>=4?6:state==2?3:state==3?6:2;
-            else if(state>=4) {
-                /* Erode on clean pass-through; keep current score unchanged when
-                   occluded or missed between beams so 5 cm ghosts can clear. */
-                next=(flags&1U)?(state==4?1:state-1):state;
-            } else if(state==2 || state==3) next=(flags&1U)?1:0;
-            if((state>=4)!=(next>=4)) {
-                unsigned row=(unsigned)i%WIDTH;
-                changed_rows[row/8]|=(uint8_t)(1U<<(row%8));
+        /* Iterate row-major (y outer, x inner) so incremental diff tokens along
+           the same row naturally coalesce into compact horizontal RLE runs. */
+        for(unsigned y=0;y<WIDTH;++y) {
+            for(unsigned x=0;x<WIDTH;++x) {
+                int i=(int)(x*WIDTH+y);
+                unsigned state=map_state(&planner_map,i),next=state;
+                unsigned flags=(scan_flags[i/4]>>((i%4)*2))&3U;
+                if(flags&2U) next=state>=4?6:state==2?3:state==3?6:2;
+                else if(state>=4) {
+                    /* Erode on clean pass-through; keep current score unchanged when
+                       occluded or missed between beams so 5 cm ghosts can clear. */
+                    next=(flags&1U)?(state==4?1:state-1):state;
+                } else if(state==2 || state==3) next=(flags&1U)?1:0;
+                uint8_t old_vis=vis_of(state), new_vis=vis_of(next);
+                if(old_vis!=new_vis) {
+                    bool wall_change=(old_vis==2U || new_vis==2U);
+                    if(wall_change) changed_rows[y/8]|=(uint8_t)(1U<<(y%8));
+                    /* Never emit transient '?' flickers in incremental 'U' frames. */
+                    if(new_vis!=0U) diff_push((uint8_t)y,(uint8_t)x,new_vis,wall_change);
+                }
+                map_set_state(&planner_map,i,(uint8_t)next);
             }
-            map_set_state(&planner_map,i,(uint8_t)next);
         }
         scan_epoch=version; last_scan=working.stamp; fresh=true;
         if(W4Maze_Active(n->cmd_id) && n->state==W4_TRACKING && route_ready) {
@@ -782,8 +1025,9 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
                 /* If we previously clamped the goal due to a wall/ghost, upgrade back
                    to the exact user target as soon as the original goal clears. */
                 if(goal_clamped && !returning_mode) {
-                    Point2D orig={n->target_x+offset_x+planner_origin,
-                                  n->target_y+offset_y+planner_origin};
+                    float ogx,ogy;
+                    odom_to_map(n->target_x,n->target_y,&ogx,&ogy);
+                    Point2D orig={ogx+planner_origin,ogy+planner_origin};
                     if(!check_collision(&planner_map,orig,PHYSICAL_RADIUS,false))
                         need_leg=true;
                 }
@@ -803,7 +1047,8 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     if(got_bump && n->pose.valid && W4Maze_Active(n->cmd_id)) {
         apply_bump_stamp(n->pose.x_m,n->pose.y_m,bx,by,bth,bside);
     }
-    /* Keep serving the persistent map even while IMU/LiDAR are recovering. */
+    /* Fast incremental 'U' diff frames plus rolling 'M' row sweep for self-healing. */
+    publish_diff(version);
     publish_row(version);
     static uint32_t last_marker;
     uint32_t marker_now=W4Port_Millis();
@@ -834,13 +1079,16 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     /* Match NoeticMaze: never fail with FAULT 9 when a scan is delayed. Plan on
        the latest map (or breadcrumb fallback for RETURN) and continuously refine. */
     bool ok=false, used_trail=false;
+    float sx_m,sy_m,gx_m,gy_m;
+    odom_to_map(n->pose.x_m,n->pose.y_m,&sx_m,&sy_m);
     if(returning_mode) {
-        ok=plan(n->pose.x_m+offset_x,n->pose.y_m+offset_y,offset_x,offset_y,true);
-        if(!ok) ok=plan(n->pose.x_m+offset_x,n->pose.y_m+offset_y,offset_x,offset_y,false);
+        odom_to_map(0.0f,0.0f,&gx_m,&gy_m);
+        ok=plan(sx_m,sy_m,gx_m,gy_m,true);
+        if(!ok) ok=plan(sx_m,sy_m,gx_m,gy_m,false);
         if(!ok) { ok=build_trail_return_route(n->pose.x_m,n->pose.y_m); used_trail=ok; }
     } else {
-        ok=plan(n->pose.x_m+offset_x,n->pose.y_m+offset_y,
-                n->target_x+offset_x,n->target_y+offset_y,false);
+        odom_to_map(n->target_x,n->target_y,&gx_m,&gy_m);
+        ok=plan(sx_m,sy_m,gx_m,gy_m,false);
     }
     key=W4Port_Lock();
     if(!need_leg || w4_stop_pending ||

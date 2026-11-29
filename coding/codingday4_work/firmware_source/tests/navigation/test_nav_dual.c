@@ -223,9 +223,27 @@ static void test_relative_straight(void)
 #ifndef W4_DISABLE_STRAIGHT_CORRECTION
 static void test_saturated_wheel_difference(void)
 {
+    float saved_limit = w4_config.pwm_limit;
+    /* First verify full 0.40 m/s tracking is reachable under the unlocked duty limit. */
     W4Motor_Stop();
     W4Motor_SetWheelSpeeds(0.4f,0.4f);
     float left=0.0f,right=0.0f;
+    for(unsigned i=0;i<400;++i) {
+        test_ms+=10;
+        W4Motor_Update(left,right,0.01f,test_ms,true);
+        /* Loaded ground response (~0.20 m/s at 0.37 duty, ~0.40 m/s at 0.57 duty). */
+        left+=0.10f*(0.98f*fmaxf(0.0f,logical_left_pwm()-0.165f)-left);
+        right+=0.10f*(1.15f*fmaxf(0.0f,logical_right_pwm()-0.180f)-right);
+    }
+    assert(fabsf(left-0.40f)<0.015f && fabsf(right-0.40f)<0.015f);
+    assert(fabsf(left-right)<0.012f);
+    assert(logical_left_pwm()>0.50f && logical_left_pwm()<w4_config.pwm_limit);
+    W4Motor_Stop();
+
+    /* Next verify saturated differential compensation still holds when capped at 40%. */
+    w4_config.pwm_limit = 0.40f;
+    W4Motor_SetWheelSpeeds(0.4f,0.4f);
+    left=0.0f; right=0.0f;
     for(unsigned i=0;i<600;++i) {
         test_ms+=10;
         W4Motor_Update(left,right,0.01f,test_ms,true);
@@ -236,6 +254,7 @@ static void test_saturated_wheel_difference(void)
     assert(fabsf(left-right)<0.012f);
     assert(left>0.21f&&logical_left_pwm()>=0.399f);
     assert(logical_right_pwm()>=0.329f&&logical_right_pwm()<0.365f);
+    w4_config.pwm_limit = saved_limit;
     W4Motor_Stop();
     assert(test_pwm_l==0.0f&&test_pwm_r==0.0f);
 }
@@ -594,7 +613,7 @@ int main(void)
     for(unsigned i=0;i<22;++i) { test_ms+=10; W4Control_Step(test_ms); }
     send("CAL,0.3100,0.3500\n");
     assert(strstr(test_ack,"CAL_ON_L3100_R3500"));
-    send("CAL,0.5,0.3500\n");
+    send("CAL,0.8,0.3500\n");
     assert(strstr(test_ack,"CAL_RANGE"));
     send("CAL?\n");
     assert(strstr(test_ack,"CAL_ON_L3100_R3500"));

@@ -25,13 +25,14 @@ static bool valid_gains(W4WheelSpeedGains gains)
            gains.kp >= 0 && gains.kp <= 0.01f && gains.ki >= 0 && gains.ki <= 0.05f;
 }
 
-float W4WheelSpeed_CommandDuty(float target_rpm, float measured_rpm, float dt,
-                               float feedforward, float *integral)
+float W4WheelSpeed_CommandDutyLimited(float target_rpm, float measured_rpm, float dt,
+                                      float feedforward, float duty_limit, float *integral)
 {
     W4WheelSpeedGains gains = w4_wheel_speed_gains;
     if (!isfinite(target_rpm) || target_rpm <= 0 || target_rpm > W4_WHEEL_PI_MAX_RPM ||
         !isfinite(measured_rpm) || !isfinite(dt) || dt <= 0 ||
-        !isfinite(feedforward) || !valid_gains(gains)) {
+        !isfinite(feedforward) || !isfinite(duty_limit) || duty_limit <= 0 || duty_limit > 1.0f ||
+        !valid_gains(gains)) {
         *integral = 0;
         return 0;
     }
@@ -41,11 +42,17 @@ float W4WheelSpeed_CommandDuty(float target_rpm, float measured_rpm, float dt,
     float candidate = *integral + gains.ki * error * dt;
     float candidate_duty = bias + candidate;
     /* Integrate only when unsaturated or when the error moves out of saturation. */
-    if ((candidate_duty >= 0 && candidate_duty <= 0.40f) ||
-        (candidate_duty > 0.40f && error < 0) || (candidate_duty < 0 && error > 0)) {
+    if ((candidate_duty >= 0 && candidate_duty <= duty_limit) ||
+        (candidate_duty > duty_limit && error < 0) || (candidate_duty < 0 && error > 0)) {
         *integral = candidate;
     }
-    return fminf(0.40f, fmaxf(0, bias + *integral));
+    return fminf(duty_limit, fmaxf(0, bias + *integral));
+}
+
+float W4WheelSpeed_CommandDuty(float target_rpm, float measured_rpm, float dt,
+                               float feedforward, float *integral)
+{
+    return W4WheelSpeed_CommandDutyLimited(target_rpm, measured_rpm, dt, feedforward, 0.40f, integral);
 }
 
 bool W4WheelSpeed_Update(W4WheelSpeedController *wheel, uint16_t count,

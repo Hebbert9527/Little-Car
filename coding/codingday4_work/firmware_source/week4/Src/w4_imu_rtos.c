@@ -6,7 +6,7 @@
 #include <math.h>
 #include <string.h>
 
-#define IO_MS 8U
+#define IO_MS 10U
 #define PI 3.14159265358979323846f
 osSemaphoreId_t Sem_ImuTick;
 W4ImuCounters W4Imu_Counters;
@@ -123,13 +123,31 @@ static bool configure(void)
 #endif
     return true;
 }
+#ifdef W4_MAZE
+static bool fast_recover_configured(void)
+{
+    if (!W4I2c_Recover(50))
+        return false;
+    uint8_t id = 0, pwr = 0xff;
+    if (W4I2c_MemRead(address, 0x75, &id, 1, IO_MS) && id == 0x70 &&
+        W4I2c_MemRead(address, 0x6b, &pwr, 1, IO_MS) && pwr == 0x00) {
+        return true;
+    }
+    return configure();
+}
+#endif
 void W4ImuTask(void *argument)
 {
     (void)argument;
     bool configured=false;unsigned failures=0;
     for(;;){
         if(!configured){
-            if(!configure()){
+            bool ok_cfg = configure();
+#ifdef W4_MAZE
+            if(!ok_cfg && W4I2c_Recover(100))
+                ok_cfg = configure();
+#endif
+            if(!ok_cfg){
                 ++W4Imu_Counters.init_failures;
                 publish(0,HAL_GetTick(),false);
                 (void)W4I2c_Recover(100);
@@ -168,9 +186,21 @@ void W4ImuTask(void *argument)
             /* A single failed transfer leaves the last calibrated sample in
                place, with its original timestamp and normal freshness limit. */
 #ifdef W4_MAZE
-            if(!calibrated||failures>=5)publish(0,now,false);
-            if(!calibrated){W4YawCal_Reset(&W4ImuCalibration);W4Imu_Counters.calibration_samples=0;}
-            if(failures>=5){configured=false;prior_valid=false;}
+            if(!calibrated){
+                publish(0,now,false);
+                W4YawCal_Reset(&W4ImuCalibration);
+                W4Imu_Counters.calibration_samples=0;
+                if(failures>=3){configured=false;prior_valid=false;}
+            }else if(failures>=2){
+                if(fast_recover_configured()){
+                    failures=0;
+                    prior_valid=false;
+                }else if(failures>=5){
+                    publish(0,now,false);
+                    configured=false;
+                    prior_valid=false;
+                }
+            }
 #else
             if(!calibrated||failures>=2)publish(0,now,false);
             if(!calibrated){W4YawCal_Reset(&W4ImuCalibration);W4Imu_Counters.calibration_samples=0;}

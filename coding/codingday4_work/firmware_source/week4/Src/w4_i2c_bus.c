@@ -265,9 +265,12 @@ static bool transfer(Operation operation, uint8_t addr7, uint8_t reg,
                 (void)osThreadFlagsWait(I2C_DONE_FLAG, osFlagsWaitAny, budget);
 
             Result terminal = result;
-            bool stopped = terminal != PENDING && wait_for_idle(deadline);
-            bool timed_out = !stopped || remaining(deadline) == 0U;
-            ok = terminal == COMPLETE && !timed_out;
+            uint32_t idle_deadline = deadline;
+            if (terminal != PENDING && remaining(deadline) < 3U)
+                idle_deadline = osKernelGetTickCount() + 3U;
+            bool stopped = terminal != PENDING && wait_for_idle(idle_deadline);
+            bool timed_out = !stopped;
+            ok = terminal == COMPLETE && stopped;
             record_transfer_result(terminal, ok, timed_out);
             if (!stopped)
                 abort_transfer(addr);

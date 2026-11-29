@@ -21,7 +21,9 @@
 #define TRACK_MIN_LINEAR_M_S 0.08f
 #define TRACK_MAX_LINEAR_M_S (motion_speed_limit)
 #define TRACK_ENABLE_LINEAR_SLEW 1
-#define TRACK_LINEAR_ACCEL_LIMIT_M_S2 0.45f
+#define TRACK_LINEAR_ACCEL_LIMIT_M_S2 0.70f
+#define TRACK_LINEAR_DECEL_LIMIT_M_S2 1.00f
+#define TRACK_CORNER_PREVIEW_SPEED_M_S 0.20f
 #define arm_cos_f32 cosf
 #define arm_sin_f32 sinf
 #define Robot_RadToDeg(x) ((x)*180.0f/W4_PI)
@@ -68,6 +70,7 @@ typedef struct {
 
 static PathProjectionResult Motion_Find_Local_Projection(float robot_x, float robot_y);
 static PathProjectionResult Motion_Find_Global_Projection(float robot_x, float robot_y);
+static Point2D Motion_Select_Lookahead_Point(float current_progress_s);
 
 static Point2D Motion_MapPoint_To_BodyFrame(const RobotState_t* current_robot_state, const Point2D* map_point)
 {
@@ -122,7 +125,10 @@ static float Motion_Distance_Between(const Point2D* a, const Point2D* b)
 static float Motion_Apply_Linear_Slew(float desired_linear_m_s)
 {
 #if TRACK_ENABLE_LINEAR_SLEW
-    float max_step = TRACK_LINEAR_ACCEL_LIMIT_M_S2 * motion_dt;
+    bool braking = (Motion_Abs(desired_linear_m_s) < Motion_Abs(s_track_last_linear_cmd_m_s)) ||
+                   (desired_linear_m_s * s_track_last_linear_cmd_m_s < 0.0f);
+    float rate = braking ? TRACK_LINEAR_DECEL_LIMIT_M_S2 : TRACK_LINEAR_ACCEL_LIMIT_M_S2;
+    float max_step = rate * motion_dt;
     float delta = desired_linear_m_s - s_track_last_linear_cmd_m_s;
 
     if (delta > max_step) {
@@ -152,16 +158,49 @@ static float Motion_Compute_Turn_Scale(float abs_heading_error_deg)
 
 static float Motion_Compute_Goal_Scale(float goal_dist_m)
 {
-    if (goal_dist_m >= TRACK_GOAL_SLOWDOWN_DIST_M) {
+    float stop_dist = TRACK_GOAL_STOP_DIST_M;
+    float brake_dist = (motion_speed_limit * motion_speed_limit) /
+                       (2.0f * TRACK_LINEAR_DECEL_LIMIT_M_S2) + 0.12f;
+    float slow_dist = fmaxf(TRACK_GOAL_SLOWDOWN_DIST_M, brake_dist);
+    if (goal_dist_m >= slow_dist) {
         return 1.0f;
     }
 
-    if (goal_dist_m <= TRACK_GOAL_STOP_DIST_M) {
+    if (goal_dist_m <= stop_dist) {
         return 0.0f;
     }
 
-    return (goal_dist_m - TRACK_GOAL_STOP_DIST_M) /
-           (TRACK_GOAL_SLOWDOWN_DIST_M - TRACK_GOAL_STOP_DIST_M);
+    return (goal_dist_m - stop_dist) / (slow_dist - stop_dist);
+}
+
+/* Preview upcoming path curvature over ~0.35..0.50 m so higher straight-line
+   cruise speeds smoothly slow to ~0.18 m/s before entering a sharp maze bend. */
+static float Motion_Preview_Corner_Cap(float current_progress_s)
+{
+    if (s_motion_path_len < 3U || motion_speed_limit <= TRACK_CORNER_PREVIEW_SPEED_M_S) {
+        return motion_speed_limit;
+    }
+    float horizon = fmaxf(0.30f, motion_speed_limit * 0.95f);
+    Point2D p_now = s_motion_path_buffer[s_last_projection_index];
+    Point2D p_near = Motion_Select_Lookahead_Point(current_progress_s);
+    float dx0 = p_near.x - p_now.x, dy0 = p_near.y - p_now.y;
+    if (dx0 * dx0 + dy0 * dy0 < 1e-5f) {
+        return motion_speed_limit;
+    }
+    float base_ang = atan2f(dy0, dx0);
+    float max_turn_deg = 0.0f;
+    float limit_s = current_progress_s + horizon;
+    for (uint16_t i = (uint16_t)s_last_projection_index; i + 1U < s_motion_path_len; ++i) {
+        if (s_motion_path_arc_len[i] > limit_s) break;
+        float sx = s_motion_path_buffer[i + 1U].x - s_motion_path_buffer[i].x;
+        float sy = s_motion_path_buffer[i + 1U].y - s_motion_path_buffer[i].y;
+        if (sx * sx + sy * sy < 1e-5f) continue;
+        float diff = Motion_Abs(Robot_RadToDeg(W4Wrap(atan2f(sy, sx) - base_ang)));
+        if (diff > max_turn_deg) max_turn_deg = diff;
+    }
+    if (max_turn_deg <= 20.0f) return motion_speed_limit;
+    float t = Motion_Clamp((max_turn_deg - 20.0f) / 30.0f, 0.0f, 1.0f);
+    return motion_speed_limit - t * (motion_speed_limit - TRACK_CORNER_PREVIEW_SPEED_M_S);
 }
 
 static Point2D Motion_Select_Lookahead_Point(float current_progress_s)
@@ -263,9 +302,10 @@ static TrackingCommand Motion_Build_Tracking_Command(const RobotState_t* current
 
     /* Dynamically shorten lookahead on sharp bends (15..35 deg) so differential
        drive does not cut across inner maze corners and snag tires. */
+    float straight_lookahead = motion_lookahead;
     if (abs_heading_error_deg > 15.0f) {
         float t = Motion_Clamp((abs_heading_error_deg - 15.0f) / 20.0f, 0.0f, 1.0f);
-        motion_lookahead = TRACK_LOOKAHEAD_DIST_M - t * (TRACK_LOOKAHEAD_DIST_M - TRACK_LOOKAHEAD_CORNER_M);
+        motion_lookahead = straight_lookahead - t * (straight_lookahead - TRACK_LOOKAHEAD_CORNER_M);
         cmd.lookahead_point = Motion_Select_Lookahead_Point(s_progress_s_m);
         lookahead_body_point = Motion_MapPoint_To_BodyFrame(current_robot_state, &cmd.lookahead_point);
         cmd.heading_error_deg = Motion_Compute_Heading_Error_For_Direction(&lookahead_body_point,
@@ -288,8 +328,8 @@ static TrackingCommand Motion_Build_Tracking_Command(const RobotState_t* current
         return cmd;
     }
 
-    // 计算线速度标量（基于有效偏差和距离降速）
-    desired_linear_m_s = motion_speed_limit;
+    // 计算线速度标量（直道快、前方急弯提前预减速、偏角与终点降速）
+    desired_linear_m_s = Motion_Preview_Corner_Cap(s_progress_s_m);
     desired_linear_m_s *= Motion_Compute_Turn_Scale(abs_heading_error_deg);
     desired_linear_m_s *= Motion_Compute_Goal_Scale(cmd.goal_dist_m);
 
@@ -546,7 +586,9 @@ void W4Noetic_Swap(const Point2D *path,unsigned count,const W4Pose *pose) {
 W4NoeticCommand W4Noetic_Step(const W4Pose *pose,float speed,float dt) {
     W4NoeticCommand out={0};
     RobotState_t r={pose->x_m,pose->y_m,pose->theta_rad};
-    motion_dt=dt; motion_speed_limit=speed; motion_lookahead=TRACK_LOOKAHEAD_DIST_M;
+    motion_dt=dt; motion_speed_limit=speed;
+    /* Scale straight-line lookahead with speed to prevent hunting above 0.18 m/s. */
+    motion_lookahead=fmaxf(TRACK_LOOKAHEAD_DIST_M,0.10f+0.55f*speed);
     if(s_motion_path_len==0U) return out;
     PathProjectionResult p=Motion_Find_Local_Projection(pose->x_m,pose->y_m);
     if(!Motion_Projection_Is_Usable(&p)) {

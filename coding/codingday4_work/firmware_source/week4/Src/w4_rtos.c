@@ -8,7 +8,7 @@ const W4TaskSpec W4_TASKS[W4_TASK_COUNT] = {
     {W4BluetoothRxTask, {.name="W4BleRx",   .priority=osPriorityAboveNormal1, .stack_size=1536}, 0},
     {W4LidarTask,       {.name="W4Lidar",   .priority=osPriorityAboveNormal,  .stack_size=2048}, 0},
     {W4PathTask,        {.name="W4Path",    .priority=osPriorityNormal,       .stack_size=2048}, 0},
-    {W4BluetoothTxTask, {.name="W4BleTx",   .priority=osPriorityBelowNormal,  .stack_size=2048}, 50},
+    {W4BluetoothTxTask, {.name="W4BleTx",   .priority=osPriorityNormal1,      .stack_size=2048}, 50},
     {W4OledTask,        {.name="W4Oled",    .priority=osPriorityLow,          .stack_size=1536}, 50}
 };
 osThreadId_t W4Threads[W4_TASK_COUNT];

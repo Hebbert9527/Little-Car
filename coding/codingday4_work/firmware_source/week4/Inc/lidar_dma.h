@@ -6,7 +6,10 @@
 #include "stm32f4xx_hal.h"
 #include "w4_contract.h"
 
-#define LIDAR_DMA_HALF_SIZE 1250U
+/* 250 B = 50 standard scan records (~10 ms at 5000 pts/s). Keeps per-point
+   pose-stamp lag <= 10 ms (5x lower motion skew than 1250 B / 50 ms) and saves
+   3 KB of SRAM while matching the 100 Hz control/IMU rate. */
+#define LIDAR_DMA_HALF_SIZE 250U
 #define LIDAR_DMA_SIZE (2U * LIDAR_DMA_HALF_SIZE)
 
 typedef enum

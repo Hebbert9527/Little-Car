@@ -160,25 +160,30 @@ void W4Motor_Update(float vl,float vr,float dt,uint32_t now,bool fixed_distance)
 #endif
         float feedforward=0.10f+(duty_at_90_rpm[physical_motor]-0.10f)*target_rpm/90.0f;
 #ifdef W4_REAR_FORWARD
-        /* The ground estimate was measured near 0.18 m/s. Let PI supply
-           the remaining duty at higher targets. */
-        if(fixed_distance) feedforward=ground_duty_per_mps[j]*fminf(fabsf(target[j]),0.18f);
+        /* Ground feedforward was measured near 0.18 m/s; above 0.18 m/s add a
+           conservative linear slope (~0.85 duty per m/s) so PI closes smoothly
+           to 0.40 m/s without startup overshoot. */
+        float speed_mag = fabsf(target[j]);
+        float high_speed_ff = 0.85f * fmaxf(0.0f, speed_mag - 0.18f);
+        if(fixed_distance)
+            feedforward=ground_duty_per_mps[j]*fminf(speed_mag,0.18f)+high_speed_ff;
         if(fixed_distance && (w4_straight_cal.enabled
 #ifdef W4_MAZE
             || W4Maze_Active(w4_nav.cmd_id)
 #endif
             ))
-            feedforward=w4_straight_cal.base[j]*fminf(fabsf(target[j])/0.18f,1.0f);
+            feedforward=w4_straight_cal.base[j]*fminf(speed_mag/0.18f,1.0f)+high_speed_ff;
         /* Extra loaded feedforward only above the original alignment speed.
            It fades during the fine turn; the existing duty limits still apply. */
         if(requested[0]*requested[1]<0.0f)
-            feedforward+=fminf(0.10f,2.0f*fmaxf(0.0f,fabsf(target[j])-0.088f));
+            feedforward+=fminf(0.10f,2.0f*fmaxf(0.0f,speed_mag-0.088f));
+        feedforward=fminf(feedforward,w4_config.pwm_limit);
 #endif
-        float duty=W4WheelSpeed_CommandDuty(target_rpm,sign*filtered_speed[j]*rpm_per_mps,
-            dt,feedforward,&wheel_integral[j]);
+        float duty=W4WheelSpeed_CommandDutyLimited(target_rpm,sign*filtered_speed[j]*rpm_per_mps,
+            dt,feedforward,w4_config.pwm_limit,&wheel_integral[j]);
         u[j]=sign*fminf(duty,w4_config.pwm_limit);
         if(!wheel_started[j]&&fabsf(requested[j])>=0.03f&&startup_seconds[j]<1.0f) {
-            if(physical_motor==1u) u[j]=sign*w4_config.pwm_limit;
+            if(physical_motor==1u) u[j]=sign*fminf(w4_config.pwm_limit,0.40f);
             else if(startup_seconds[j]>=0.15f) u[j]=sign*0.60f;
         }
 #ifdef W4_REAR_FORWARD

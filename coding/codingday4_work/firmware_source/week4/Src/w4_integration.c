@@ -70,6 +70,10 @@ bool W4Telemetry_SubmitLine(const char *line, uint16_t len)
     return true;
 }
 
+#ifndef W4_LIDAR_RANGE_OFFSET_M
+#define W4_LIDAR_RANGE_OFFSET_M 0.0f
+#endif
+
 /* P point-cloud frame, throttled to 10 ms exactly like the Week3 app.c. */
 void App_OnLidarPoint(float angle_deg, float distance_mm, uint8_t quality, bool new_scan)
 {
@@ -78,13 +82,17 @@ void App_OnLidarPoint(float angle_deg, float distance_mm, uint8_t quality, bool 
     W4Maze_Point(angle_deg,distance_mm,quality,new_scan,now);
 #endif
     if (new_scan) s_scan_pending = true;
-    if (s_point_attempted && (uint32_t)(now - s_last_point_ms) < 10U) return;
+    /* Keep BLE point telemetry at 20 Hz (50 ms) even with 10 ms LiDAR DMA blocks
+       so BLE UART throughput stays safely below the module's buffer ceiling. */
+    if (s_point_attempted && (uint32_t)(now - s_last_point_ms) < 50U) return;
     s_point_attempted = true;
     s_last_point_ms = now;
+    float tx_distance_mm = distance_mm - (W4_LIDAR_RANGE_OFFSET_M * 1000.0f);
+    if (tx_distance_mm < 0.0f) tx_distance_mm = 0.0f;
     char line[TX_LINE_MAX];
     int n = snprintf(line, sizeof line, "P,%lu,%lu,%ld,%ld,%u,%u\n",
                      (unsigned long)(s_p_seq++), (unsigned long)now,
-                     (long)lroundf(angle_deg * 100.0f), (long)lroundf(distance_mm),
+                     (long)lroundf(angle_deg * 100.0f), (long)lroundf(tx_distance_mm),
                      (unsigned)quality, (unsigned)(s_scan_pending ? 1U : 0U));
     if (n > 0 && n < (int)sizeof line) {
         if (W4Telemetry_SubmitLine(line, (uint16_t)n)) s_scan_pending = false;

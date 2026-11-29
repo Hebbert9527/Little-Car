@@ -31,4 +31,5 @@ void W4Maze_NotifyBump(const W4Pose *bump_pose,int8_t side);
 bool W4Maze_GoalClamped(void);
 unsigned W4Maze_RouteCount(void);
 unsigned W4Maze_TrailCount(void);
+float W4Maze_IcpThetaRad(void);
 #endif

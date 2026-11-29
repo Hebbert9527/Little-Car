@@ -12,6 +12,7 @@ U32_MAX = (1 << 32) - 1
 I32_MIN, I32_MAX = -(1 << 31), (1 << 31) - 1
 _UINT = re.compile(rb"[0-9]{1,10}\Z")
 _INT = re.compile(rb"-?[0-9]{1,10}\Z")
+_DIFF_TOK = re.compile(rb"([0-9]{1,3}):([0-9]{1,3})(?:\+([0-9]{1,3}))?([#.?])\Z")
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,24 @@ def parse_line(line: bytes) -> Point | Imu | Navigation | Ack | Diagnostic:
         if len(parts[-1])!=width or any(c not in b'#.?' for c in parts[-1]):
             raise ValueError('invalid occupancy row')
         return Diagnostic('M',tuple(p.decode() for p in parts[1:]))
+    if len(parts)==8 and parts[0]==b'U':
+        _number(parts[1],0,U32_MAX)
+        for offset in parts[2:4]: _number(offset,I32_MIN,I32_MAX,True)
+        _number(parts[4],1,1000)  # millimetres per cell
+        center=_number(parts[5],1,127)
+        width=2*center+1
+        _number(parts[6],0,U32_MAX)
+        if not parts[7]:
+            raise ValueError('empty incremental map update')
+        for tok in parts[7].split(b';'):
+            m=_DIFF_TOK.fullmatch(tok)
+            if not m:
+                raise ValueError('invalid incremental map token')
+            row=int(m.group(1)); col=int(m.group(2))
+            run=int(m.group(3)) if m.group(3) else 1
+            if row>=width or col>=width or run<1 or col+run>width:
+                raise ValueError('incremental map token out of bounds')
+        return Diagnostic('U',tuple(p.decode() for p in parts[1:]))
     if len(parts) >= 2 and parts[0] in (b'D', b'T', b'B', b'S', b'Q'):
         return Diagnostic(parts[0].decode(), tuple(p.decode() for p in parts[1:]))
     if len(parts) == 7 and parts[0] == b"P":

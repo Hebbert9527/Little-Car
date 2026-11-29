@@ -738,6 +738,78 @@ static void test_goal_clamping_closed_loop(void) {
     reset_run();
 }
 
+/* Stage 20: 3-DOF point-to-line ICP estimates and compensates accumulated yaw
+   drift as the robot moves through a room, keeping walls sharp instead of slanted. */
+static void test_icp_3dof_yaw_correction(void) {
+    reset_run();
+    /* Establish initial room reference at true pose (0, 0, pi/2). */
+    for(unsigned i=0;i<2;++i) {
+        for(int deg=0;deg<360;deg+=3) {
+            float a=W4_PI/2.0f-deg*W4_PI/180.0f;
+            float c=cosf(a),s=sinf(a);
+            float d=fminf(fabsf(c)>0.001f?(copysignf(1.2f,c))/c:10.0f,
+                          fabsf(s)>0.001f?(copysignf(1.2f,s))/s:10.0f);
+            W4Maze_Point((float)deg,1000.0f*d,12,deg==0,test_ms);
+        }
+        test_ms+=100; W4Path_Poll();
+    }
+    /* Move robot forward 8 cm in steps while injecting +0.06 rad (~3.4 deg) odom yaw bias.
+       Physical room walls stay fixed; lidar sees true room, odom claims theta = pi/2 + bias. */
+    for(unsigned step=1;step<=5;++step) {
+        float true_y=0.015f*(float)step;
+        float yaw_err=0.012f*(float)step; /* grows to +0.060 rad */
+        w4_nav.pose.x_m=0.0f;
+        w4_nav.pose.y_m=true_y;
+        w4_nav.pose.theta_rad=W4Wrap(W4_PI/2.0f+yaw_err);
+        w4_nav.pose.stamp_ms=test_ms;
+        for(int deg=0;deg<360;deg+=3) {
+            /* True robot heading is still pi/2; lidar scans the fixed 2.4x2.4 m room. */
+            float a=W4_PI/2.0f-deg*W4_PI/180.0f;
+            float c=cosf(a),s=sinf(a);
+            float dx=fabsf(c)>0.001f?(copysignf(1.2f,c))/c:10.0f;
+            float dy=fabsf(s)>0.001f?(copysignf(1.2f,s)-true_y)/s:10.0f;
+            float d=fminf(dx,dy);
+            W4Maze_Point((float)deg,1000.0f*d,12,deg==0,test_ms);
+        }
+        test_ms+=100; W4Path_Poll();
+    }
+    /* 3-DOF ICP must rotate map<-odom negatively to cancel the +0.06 rad odom yaw bias. */
+    float icp_th=W4Maze_IcpThetaRad();
+    assert(icp_th<-0.025f && icp_th>-0.085f);
+    reset_run();
+    assert(fabsf(W4Maze_IcpThetaRad())<1e-6f);
+}
+
+/* Stage 21: Speed-adaptive lookahead and upcoming-corner preview deceleration. */
+static void test_speed_adaptive_tracking(void) {
+    reset_run();
+    /* L-shaped path: straight +Y for 1.0 m, then sharp 90 deg right turn (+X). */
+    Point2D lpath[41];
+    unsigned n=0;
+    for(unsigned i=0;i<=20;++i) lpath[n++]=(Point2D){0.0f,0.05f*(float)i};
+    for(unsigned i=1;i<=20;++i) lpath[n++]=(Point2D){0.05f*(float)i,1.0f};
+    W4Pose p={test_ms,0.0f,0.05f,W4_PI/2.0f,1};
+    W4Noetic_Load(lpath,n,&p);
+    /* Far from the corner on a straight leg at 0.35 m/s: lookahead scales > 0.25 m
+       and commanded speed ramps above 0.24 m/s. */
+    W4NoeticCommand cmd={0};
+    for(unsigned i=0;i<80;++i) {
+        cmd=W4Noetic_Step(&p,0.35f,0.01f);
+        assert(cmd.valid);
+    }
+    assert(cmd.lookahead.y - p.y_m >= 0.24f);
+    assert(cmd.v >= 0.28f);
+    /* Approach within 0.25 m of the 90 deg corner: curvature preview must proactively
+       slow linear speed down toward ~0.18 m/s BEFORE heading error spikes. */
+    p.y_m=0.80f;
+    for(unsigned i=0;i<60;++i) {
+        cmd=W4Noetic_Step(&p,0.35f,0.01f);
+        assert(cmd.valid);
+    }
+    assert(cmd.v <= 0.21f);
+    reset_run();
+}
+
 #ifndef TEST_STAGE
 #define TEST_STAGE 0
 #endif
@@ -775,6 +847,8 @@ int main(void) {
     if(TEST_STAGE==0 || TEST_STAGE==17) { maze_test_stage=17; test_rear_wall_blocks_backoff(); }
     if(TEST_STAGE==0 || TEST_STAGE==18) { maze_test_stage=18; test_stuck_limit_and_stop(); }
     if(TEST_STAGE==0 || TEST_STAGE==19) { maze_test_stage=19; test_goal_clamping_closed_loop(); }
+    if(TEST_STAGE==0 || TEST_STAGE==20) { maze_test_stage=20; test_icp_3dof_yaw_correction(); }
+    if(TEST_STAGE==0 || TEST_STAGE==21) { maze_test_stage=21; test_speed_adaptive_tracking(); }
     reset_run(); assert(!W4Maze_Fresh(test_ms));
     return 0;
 }

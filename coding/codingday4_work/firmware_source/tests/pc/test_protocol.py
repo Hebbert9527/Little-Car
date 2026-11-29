@@ -90,5 +90,16 @@ class RoundedImuTests(unittest.TestCase):
     def test_rounded_pi_heading_is_valid(self):
         self.assertEqual(p.parse_line(b'I,0,10,18000,0').heading_cdeg,18000)
 
+    def test_incremental_map_diff_frame_parsing(self):
+        frame=p.parse_line(b'U,3,-12,8,50,106,35,106:100+4.;106:106#;107:106?')
+        self.assertEqual(frame.kind,'U')
+        self.assertEqual(frame.fields[:6],('3','-12','8','50','106','35'))
+        for bad in (b'U,3,0,0,50,106,35,',
+                    b'U,3,0,0,50,106,35,213:0#',
+                    b'U,3,0,0,50,106,35,106:210+5#',
+                    b'U,3,0,0,50,106,35,106:10+0.',
+                    b'U,3,0,0,50,106,35,106:10x'):
+            with self.assertRaises(ValueError): p.parse_line(bad)
+
 if __name__ == '__main__': unittest.main()
 

@@ -69,7 +69,8 @@ def main():
     args = parser.parse_args()
     if args.maze:
         args.define.extend(['W4_MAZE','W4_DUAL_ENCODER','W4_CALIBRATED','W4_REAR_FORWARD',
-                            'W4_IMU_DIAGNOSTICS','W4_WHEEL_DIAGNOSTICS'])
+                            'W4_IMU_DIAGNOSTICS','W4_WHEEL_DIAGNOSTICS',
+                            'W4_LIDAR_RANGE_OFFSET_M=0.258f'])
         if args.out=='build/integration':
             args.out='build/maze'
     gcc = find_gcc(args.gcc)

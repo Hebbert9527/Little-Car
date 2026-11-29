@@ -14,18 +14,22 @@ import sys
 from protocol import Point, Imu, Navigation, Ack, Diagnostic, StreamDecoder, SequenceTracker, radar_world_axes, command
 
 class MapHistory:
-    """Keep confirmed walls for an epoch; transport updates never erase them."""
+    """Keep confirmed walls for an epoch; supports both full 'M' rows and fast
+    incremental 'U' RLE cell updates."""
     def __init__(self):
         self.clear()
 
     def clear(self):
         self.rows={}
         self.epoch=None
-        self.cell_m=.1
-        self.center=24
+        self.cell_m=.05
+        self.center=106
         self.dx=self.dy=0.0
         self.scan_time=None
         self.awaiting_new_epoch=False
+        self.dirty=True
+        self._rgb=None
+        self._rgb_width=0
 
     def reset_pending(self):
         # ACK can overtake a cached map row in the transport queue. Keep the
@@ -35,12 +39,71 @@ class MapHistory:
         self.epoch=previous
         self.awaiting_new_epoch=True
 
-    def update(self, frame, received):
-        version,row,dx,dy,*payload=frame.fields
+    def _accept_epoch(self, version, cell_m, center):
         if self.epoch is not None:
             delta=(int(version)-int(self.epoch)) & 0xffffffff
             if delta>=0x80000000 or (delta==0 and self.awaiting_new_epoch):
+                return False
+        if (version,cell_m,center)!=(self.epoch,self.cell_m,self.center):
+            self.clear()
+            self.epoch,self.cell_m,self.center=version,cell_m,center
+        return True
+
+    def _paint_row_rgb(self, row, cells):
+        if self._rgb is None or row>=self._rgb_width:
+            return
+        # Unknown=#eceff1, explored floor=#ddf2e3, wall=#1c2024
+        arr=self._rgb[row]
+        for col,c in enumerate(cells):
+            if c=='#': arr[col]=(28,32,36)
+            elif c=='.': arr[col]=(221,242,227)
+            else: arr[col]=(236,239,241)
+
+    def _paint_run_rgb(self, row, col, run, ch):
+        if self._rgb is None or row>=self._rgb_width:
+            return
+        color=(28,32,36) if ch=='#' else ((221,242,227) if ch=='.' else (236,239,241))
+        self._rgb[row,col:col+run]=color
+
+    def update(self, frame, received):
+        if frame.kind=='U':
+            version,dx,dy,cell_mm,center,age,tokens=frame.fields
+            cell_m,center=int(cell_mm)/1000,int(center)
+            age_ms=int(age)
+            scan_time=None if age_ms==0xffffffff else received-age_ms/1000
+            live=age_ms<1000
+            if not self._accept_epoch(version,cell_m,center):
                 return
+            width=2*center+1
+            for tok in tokens.split(';'):
+                ch=tok[-1]
+                row_s,rest=tok[:-1].split(':')
+                row=int(row_s)
+                if '+' in rest:
+                    col_s,run_s=rest.split('+')
+                    col,run=int(col_s),int(run_s)
+                else:
+                    col,run=int(rest),1
+                old=self.rows.get(row,'?'*width)
+                if live:
+                    updated=old[:col]+(ch*run)+old[col+run:]
+                else:
+                    seg=[]
+                    for prev in old[col:col+run]:
+                        if prev=='#' or ch=='#': seg.append('#')
+                        elif prev=='.' or ch=='.': seg.append('.')
+                        else: seg.append('?')
+                    updated=old[:col]+''.join(seg)+old[col+run:]
+                self.rows[row]=updated
+                if live:
+                    self._paint_run_rgb(row,col,run,ch)
+                else:
+                    self._paint_row_rgb(row,updated)
+            self.dx,self.dy=int(dx)/1000,int(dy)/1000
+            self.scan_time=scan_time
+            self.dirty=True
+            return
+        version,row,dx,dy,*payload=frame.fields
         cell_m,center,scan_time,live=.1,24,received,True
         if len(payload)==4:
             cell_mm,center,age,cells=payload
@@ -50,9 +113,8 @@ class MapHistory:
             live=age_ms<1000
         else:
             cells=payload[0]
-        if (version,cell_m,center)!=(self.epoch,self.cell_m,self.center):
-            self.clear()
-            self.epoch,self.cell_m,self.center=version,cell_m,center
+        if not self._accept_epoch(version,cell_m,center):
+            return
         row=int(row)
         if live:
             # Trust live board rows directly so eroded ghost '#' layers revert to '.'
@@ -60,8 +122,26 @@ class MapHistory:
         else:
             old=self.rows.get(row,'?'*len(cells))
             self.rows[row]=''.join('#' if before=='#' or new=='#' else ('.' if before=='.' or new=='.' else '?') for before,new in zip(old,cells))
+        self._paint_row_rgb(row,self.rows[row])
         self.dx,self.dy=int(dx)/1000,int(dy)/1000
         self.scan_time=scan_time
+        self.dirty=True
+
+    def extent(self):
+        half=(self.center+0.5)*self.cell_m
+        return (-half-self.dx, half-self.dx, -half-self.dy, half-self.dy)
+
+    def render_rgb(self, np):
+        width=2*self.center+1
+        if self._rgb is None or self._rgb_width!=width:
+            self._rgb=np.empty((width,width,3),dtype=np.uint8)
+            self._rgb[:,:]=(236,239,241)
+            self._rgb_width=width
+            for row,cells in self.rows.items():
+                if 0<=row<width:
+                    self._paint_row_rgb(row,cells)
+        self.dirty=False
+        return self._rgb
 
     def occupied(self):
         return [((col-self.center)*self.cell_m-self.dx,
@@ -98,8 +178,10 @@ def set_map_view(axes, half):
     axes[1].set_xlabel(f'World X / m (relative to C1) | view {2*half:g} x {2*half:g} m')
 
 
-def map_display_status(nav, imu_fresh, map_time, now, ack=None):
+def map_display_status(nav, imu_fresh, map_time, now, ack=None, connected=True):
     """A frozen map is historical evidence, never permission to navigate."""
+    if not connected:
+        return False, 'BLE connecting / disconnected | saved walls retained'
     age = None if map_time is None else max(0.0, now-map_time)
     fault = nav is not None and nav.state == 'FAULT'
     fresh = not fault and imu_fresh and age is not None and age < 1.0
@@ -301,22 +383,26 @@ def ble_source(receiver,stop,args):
     asyncio.run(run())
 
 def run_gui(receiver,stop,args):
+    import numpy as np
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation
+    from matplotlib.patches import Patch
     from matplotlib.widgets import TextBox, Button, Slider
     fig,(nav,radar)=plt.subplots(1,2,figsize=(13,8))
     fig.subplots_adjust(bottom=.52,top=.85)
     fig.canvas.manager.set_window_title('Week4 navigation and sensors')
     for ax,title in ((nav,'Pose / path / target (metres)'),(radar,'LiDAR / world axes (metres)')):
         ax.set(title=title,xlim=(-args.range_m,args.range_m),ylim=(-args.range_m,args.range_m),xlabel='x / m',ylabel='y / m')
-        ax.set_aspect('equal'); ax.grid(True)
+        ax.set_aspect('equal'); ax.grid(True,alpha=0.35)
     radar.set_xlabel('World X / m (relative to C1)')
     radar.set_ylabel('World Y / m (relative to C1)')
     set_map_view((nav,radar),args.range_m)
     ray_heading,=radar.plot([],[],'r-',lw=2)
-    free_floor=nav.scatter([],[],s=14,marker='s',color='#d9f0df',zorder=1,label='explored floor')
-    walls=nav.scatter([],[],s=16,marker='s',color='#2f2f2f',zorder=2,label='maze walls')
     map_history=MapHistory()
+    map_img=nav.imshow(map_history.render_rgb(np),origin='lower',interpolation='nearest',
+                       extent=map_history.extent(),zorder=1)
+    walls_patch=Patch(facecolor='#1c2024',label='maze walls')
+    floor_patch=Patch(facecolor='#ddf2e3',edgecolor='#a8cdb2',label='explored floor')
     start_marker,=nav.plot([0.0],[0.0],'g^',ms=8,zorder=3,label='start (0,0)')
     planned,=nav.plot([],[],'--',color='#1b9e77',lw=1.8,zorder=4,label='planned route')
     next_leg=None
@@ -327,7 +413,7 @@ def run_gui(receiver,stop,args):
     heading,=nav.plot([],[],'r-',lw=2.0,zorder=7)
     target,=nav.plot([],[],'rx',ms=12,mew=2,zorder=7,label='target')
     cloud=radar.scatter([],[],s=5)
-    fig.legend(handles=[walls, free_floor, planned, path, return_path, start_marker, target], loc='center',
+    fig.legend(handles=[walls_patch, floor_patch, planned, path, return_path, start_marker, target], loc='center',
                bbox_to_anchor=(.5, .44), ncol=4, fontsize=8,
                frameon=False, columnspacing=1.1, handlelength=1.6)
     title=fig.text(.07,.94,'DEMO - synthetic data' if args.demo else 'Week4 live telemetry',fontsize=16)
@@ -443,23 +529,25 @@ def run_gui(receiver,stop,args):
                         planned_route=(cmd_id,is_ret,pts)
                 except ValueError:
                     pass
-            elif isinstance(frame,Diagnostic) and frame.kind=='M':
+            elif isinstance(frame,Diagnostic) and frame.kind in ('M','U'):
                 map_history.update(frame, received)
             elif isinstance(frame,Point):
                 theta=latest_nav.theta_mrad/1000 if latest_nav else math.pi/2
                 points.append((received,*radar_world_axes(frame.angle_cdeg,frame.distance_mm,theta)))
             elif isinstance(frame,Imu): latest_imu,imu_time=frame,received
+        state=receiver.snapshot()
         while points and now-points[0][0]>3: points.popleft()
-        imu_fresh=imu_time is not None and now-imu_time<0.8
-        map_fresh, map_title = map_display_status(latest_nav, imu_fresh, map_history.scan_time, now, receiver.latest_ack)
+        imu_fresh=imu_time is not None and now-imu_time<1.5
+        map_fresh, map_title = map_display_status(latest_nav, imu_fresh, map_history.scan_time, now, receiver.latest_ack, connected=state['connected'])
         # Keep historical cells on sensor/transport failure; clear only on
         # explicit RESET, reboot or a new map epoch (handled above).
-        free_floor.set_offsets(map_history.free_cells() or [[math.nan,math.nan]])
-        walls.set_alpha(1.0)
-        walls.set_offsets(map_history.occupied() or [[math.nan,math.nan]])
+        if map_history.dirty:
+            map_img.set_data(map_history.render_rgb(np))
+            map_img.set_extent(map_history.extent())
         nav.set_title(map_title, color='black' if map_fresh else 'darkred', fontsize=10)
         radar.set_title('LiDAR / world axes (metres)' if imu_fresh else
-                        'LiDAR / last heading (IMU unavailable)')
+                        ('LiDAR / waiting for BLE connection' if not state['connected'] else
+                         'LiDAR / last heading (IMU unavailable)'))
         if history.outbound_points:
             path.set_data(*zip(*history.outbound_points))
         else:
@@ -487,7 +575,7 @@ def run_gui(receiver,stop,args):
         if not state['connected']: speed_status.set_text('Apply to set')
         status.set_text(str(state))
         with receiver.lock:
-            lines=[f'{k}: '+','.join(d.fields) for k,d in sorted(receiver.diagnostics.items()) if k not in ('T','M')]
+            lines=[f'{k}: '+','.join(d.fields) for k,d in sorted(receiver.diagnostics.items()) if k not in ('T','M','U')]
             if receiver.latest_ack: lines.insert(0,f'ACK: {receiver.latest_ack}')
             if receiver.tasks:
                 lines.append('T: ms,id,name,priority,stack_bytes,wakes,max_period_us,max_elapsed_us,max_jitter_us,misses,min_free_bytes')
@@ -496,7 +584,7 @@ def run_gui(receiver,stop,args):
         details.set_text('\n'.join(lines[:13]))
         if args.duration and now-started>=args.duration: plt.close(fig)
         return path,cloud
-    animation=FuncAnimation(fig,update,interval=100,cache_frame_data=False)
+    animation=FuncAnimation(fig,update,interval=50,cache_frame_data=False)
     plt.show()
     stop.set()
     return animation

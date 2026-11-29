@@ -251,3 +251,34 @@ class ReturnAndFreeMapTests(unittest.TestCase):
         h.update(m.Ack(3,'OK','RESET_PENDING'))
         self.assertFalse(h.outbound_points)
         self.assertFalse(h.return_points)
+
+    def test_incremental_u_frames_update_walls_erode_ghosts_and_render_rgb(self):
+        import monitor as m
+        from protocol import parse_line
+        history=m.MapHistory()
+        history.update(parse_line(b'U,5,0,0,50,106,20,106:104+2.;106:106#'),100.0)
+        self.assertEqual(history.occupied(),[(0.0,0.0)])
+        self.assertEqual(len(history.free_cells()),2)
+        # Live U frame erodes ghost wall back to free floor.
+        history.update(parse_line(b'U,5,0,0,50,106,30,106:106.'),100.1)
+        self.assertFalse(history.occupied())
+        self.assertEqual(len(history.free_cells()),3)
+        # Stale U frame retains confirmed wall.
+        history.update(parse_line(b'U,5,0,0,50,106,20,106:106#'),100.2)
+        history.update(parse_line(b'U,5,0,0,50,106,5000,106:106.'),105.0)
+        self.assertEqual(history.occupied(),[(0.0,0.0)])
+        # RESET barrier blocks old epoch U frames.
+        history.reset_pending()
+        history.update(parse_line(b'U,5,0,0,50,106,10,106:106#'),105.5)
+        self.assertFalse(history.occupied())
+        history.update(parse_line(b'U,6,10,-20,50,106,15,106:106#'),106.0)
+        self.assertEqual(history.occupied(),[(-0.01,0.02)])
+        self.assertAlmostEqual(history.extent()[0],-5.335,places=3)
+        try:
+            import numpy as np
+        except ImportError:
+            return
+        img=history.render_rgb(np)
+        self.assertEqual(img.shape,(213,213,3))
+        self.assertEqual(tuple(img[106,106]),(28,32,36))
+        self.assertEqual(tuple(img[0,0]),(236,239,241))

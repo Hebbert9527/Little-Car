@@ -8,12 +8,13 @@ W4Config w4_config={
     .wheel_kp=1.0f,.wheel_ki=2.0f,.wheel_kd=0.0f,.wheel_ff=1.0f,
     .heading_kp=2.0f,.heading_ki=0.0f,.heading_kd=0.05f,
 #ifdef W4_DUAL_ENCODER
-    /* The 0.175 m track needs up to 0.088 m/s per wheel for steering. */
-    .max_v=0.40f,.max_wheel=0.49f,
+    /* The 0.175 m track needs up to 0.088 m/s per wheel for steering.
+       Loaded ground runs need ~50-56% duty at 0.40 m/s plus steering margin. */
+    .max_v=0.40f,.max_wheel=0.49f,.pwm_limit=0.75f,
 #else
-    .max_v=0.15f,.max_wheel=0.25f,
+    .max_v=0.15f,.max_wheel=0.25f,.pwm_limit=0.4f,
 #endif
-    .max_w=1.0f,.pwm_limit=0.4f,
+    .max_w=1.0f,
     .position_tol=0.05f,.heading_tol=5.0f*W4_PI/180.0f,.step_m=0.05f
 };
 W4NavSnapshot w4_nav;
