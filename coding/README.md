@@ -1,23 +1,23 @@
 # Coding Day 4 当前进度与聊天交接
 
-最后保存于 2026-11-28。最新状态见第77节：修复 ChatGPT `walls_5cm` 引入的 4 项固件缺陷（`BEAMS` 120→240 1.5° 压缩射线 + 漏检不重置 `state=6` 的残影擦除 + Tikhonov 正则化阻尼 ICP 与 `±30 mm` 限幅 + 4×4 粗块位图加速 5 cm A\* 消除 819 ms RTOS 饿死 + `RETURN` 3×3 足迹与 1.5 s 防抖），15 组 Cortex-M4 与 35 项 PC 回归全通过，已完成上板烧录及 112,068 有效 HEX 字节独立读回校验（差异 0）。
+最后保存于 2026-11-29。最新状态见第78节：新增碰墙/卡轮双通道检测与安全斜退脱困重规划（4 扇区原始雷达护盾 + 双编码器 0.35 s 堵转检测 + 刹停/后墙验空/10 cm 斜退/回稳/临时障碍烙印与清亲和力重规划 + 3 次熔断）、`GOAL_BLOCKED` 终点安全吸附（0.35 m 内偏向来路侧吸附且残影消退后自动切回原目标）与过弯防切角调优（35° 原地转向阈值 + 18→11 cm 动态弯道前瞻），15 组 Cortex-M4（含 19 个迷宫场景）回归全通过，已完成上板烧录及 117,892 有效 HEX 字节独立读回校验（差异 0）。
 
-> **当前板上已更新为 5 cm 修复加速版 `build/walls_5cm_fixed`。** 15 组 Cortex-M4、35 项 PC 回归全通过；112,068 个有效 HEX 字节独立读回差异 0；烧录前后 TIM4/TIM12 四路 PWM 寄存器全 0。
+> **当前板上已更新为碰墙斜退脱困 + 终点安全吸附版 `build/bump_backoff_recovery`。** 15 组 Cortex-M4（19 阶段迷宫）全通过；117,892 个有效 HEX 字节独立读回差异 0；烧录前后 TIM4/TIM12 PWM 寄存器全 0。
 
-**当前聊天入口：`D:\EMBEGGed\week4codingday\coding\coding(1)\coding\README.md`。** 本次操作使用该目录的活动工程及日志。早期记录中的其他绝对路径、串口和硬件状态仅供历史参考，当前接续见第 77 节，第 44 至 61 节保留历史实车结果。第22至43节保留整车联调记录。
+**当前聊天入口：`D:\EMBEGGed\week4codingday\coding\coding(1)\coding\README.md`。** 本次操作使用该目录的活动工程及日志。早期记录中的其他绝对路径、串口和硬件状态仅供历史参考，当前接续见第 78 节，第 44 至 61 节保留历史实车结果。第22至43节保留整车联调记录。
 
-## 1. 最关键的当前状态（第77节）
+## 1. 最关键的当前状态（第78节）
 
 | 项目 | 当前事实 |
 |---|---|
-| 板上固件 | `codingday4_work/firmware_source/build/walls_5cm_fixed/Week4_Integrated.hex`，5 cm 240 射线防残影 + 粗块位图加速 A\* + 阻尼 ICP + `RETURN` 防抖版 |
-| HEX SHA256 | `036c1ea91279245eb4435485cd9828c15a98a1cb5a13a829ff97e9a7e2c19307` |
-| ELF SHA256 | `0c158d9543f20e5aa78d40d2bfcd4a64a0a896306a4fe8b81d4fa63448aabb71` |
-| 验证 | 15 组 Cortex-M4、35 项 PC 全通过；112,068 有效 HEX 字节独立读回差异 0；烧录前后 TIM4/TIM12 PWM 寄存器全 0 |
-| 导航 | 5 cm 网格 + 1.5°（240 射线）；漏检不重置 `state=6` 残影擦除；Tikhonov 阻尼 ICP（`±30 mm`）；4×4 粗块障碍位图加速 A\*；`RETURN` 3×3 自由足迹与 1.5 s 防抖；预留 `W4_LIDAR_RANGE_OFFSET_M=0.0f` 待卷尺核对 |
+| 板上固件 | `codingday4_work/firmware_source/build/bump_backoff_recovery/Week4_Integrated.hex`，碰墙斜退脱困 + 终点安全吸附 + 过弯防切角版 |
+| HEX SHA256 | `0e30a8a2bc7cb7afe70e1741b579c4d90a6cde5309bb727c08e2d870fcc8dacc` |
+| ELF SHA256 | `6a2ffd858c7345b4501814ff7f813d069d85c4b5f09b2ac6e572bd26fb753f07` |
+| 验证 | 15 组 Cortex-M4（含 19 阶段迷宫闭环）全通过；117,892 有效 HEX 字节独立读回差异 0；烧录后 TIM4/TIM12 四路 PWM 寄存器全 0 |
+| 导航 | 5 cm 网格 + 1.5°（240 射线）；原始点云 4 扇区实时近距护盾（前 14 cm / 左右前胎侧 13 cm / 后 16 cm 倒车验空）；双编码器 0.35 s 堵转 + 10 cm 斜退 + `state=5` 临时障碍烙印重规划 + 3 次熔断；`GOAL_BLOCKED` 0.35 m 安全吸附（保留 `PHYSICAL_RADIUS=15 cm`）；过弯 35° 原地转 + 18→11 cm 动态前瞻；确认雷达位于两轮轴心正上方（`W4_C1_FORWARD_OFFSET_M=0`, `W4_C1_LEFT_OFFSET_M=0`）；预留 `W4_LIDAR_RANGE_OFFSET_M=0.0f` 待卷尺核对 |
 | 前端 | 新鲜扫描行（`age < 1000 ms`）实时同步板端擦除残影 `# -> .`，离线/失联保留墙体；默认 ±5 m 视野 |
 | 电机约定 | 车尾前置、逻辑左右交换；固定直行逻辑左0.3099/右0.3559，CAL约定及编码器参数保留 |
-| 实车条件 | 已于 2026-11-28 18:48 烧录校验并复位（备份见 `build/walls_5cm_fixed/before_flash.bin`）；待办见第 77 节（雷达扫描速度/波特率与车速优化、终点掉头消除万向轮影响、卷尺核对雷达偏置、建图规划方案选型） |
+| 实车条件 | 已于 2026-11-29 16:03 烧录校验并复位（备份见 `build/bump_backoff_recovery/before_flash.bin`）；待开展碰墙脱困/终点吸附实车联调及第 77 节保留待办（卷尺核对雷达偏置、扫描速率与车速优化、终点掉头万向轮优化） |
 
 用匹配 `build/path_clear_fix` 的ELF解释当前RAM。第67节 `static_walls_5m` 为上一版，备份及身份检查在 `build/path_clear_fix/before_flash.bin`、`previous_identity.json`。
 
@@ -1207,3 +1207,41 @@ RTOS初始化/内核/1kHz时基/队列信号量互斥锁/线程创建/调度器�
 3. **前期保留待办**：
    - 用卷尺实测正前方 50 cm 靶板雷达读数，确认是否存在约 `+23 cm` 径向偏置并决定是否启用 `W4_LIDAR_RANGE_OFFSET_M`。
    - 结合本版实测表现，后续决定是否切换到更优的建图与规划方案（双分辨率+3-DOF扫描匹配 / 正交直线墙 / 局部滑窗等）。
+
+## 78. 2026-11-29 碰墙/卡轮斜退脱困重规划 + 终点安全吸附 + 过弯防切角（已验证、已烧录校验）
+
+### 几何确认与设计背景
+
+- 用户确认实物结构：**雷达位于两驱动轮同一垂直截面正中央**（左右为两驱动轮，雷达外缘到轮胎内侧水平空隙约 4 cm，两轮外缘总宽 20 cm、半宽 10 cm、轮径 6.8 cm），因此 `W4_C1_FORWARD_OFFSET_M = 0.0f` 与 `W4_C1_LEFT_OFFSET_M = 0.0f` 保持为 0，驱动轮包络相对雷达中心严格对称（横向 `±10.0 cm`，外角扫掠半径 `10.6 cm`）。
+- 针对两项实车痛点——(1) 终点落入墙内或离墙 `< 15 cm` 导致 `WAIT,GOAL_BLOCKED` 停滞；(2) 拐角/贴墙时轮胎卡墙无法前进——保留行驶安全半径 `PHYSICAL_RADIUS = 0.15 m` 不降（避免改小到 5 cm 破坏半宽约束），以“碰墙后退重规划”为主线完成 4 项固件改进。
+
+### 具体改动
+
+1. **原始点云 4 扇区实时近距护盾（`week4/Inc/w4_maze.h`、`week4/Src/w4_maze.c`）**：
+   - `W4Maze_Point()` 在每圈扫描中按车体坐标系统计 4 扇区次近距离（过滤单点飞点）：正前 `±35°`（`front_m`）、左前 `+25°..+85°`（`fl_m`）、右前 `-85°..-25°`（`fr_m`）、正后 `145°..215°`（`rear_m`），通过 `W4Maze_GetProximity()` 线程安全供控制任务读取（有效期 500 ms）。
+2. **双通道碰墙检测 + 安全斜退脱困状态机（`week4/Src/w4_control.c`）**：
+   - 在 `W4_MAZE` 分支独立维护 `maze_stall_time[2]`（避免被 `drive_wheels(..., false)` 清零），跳过起步 300 ms 助推期后：
+     - **通道 1（物理卡轮）**：任一轮 `|req| >= 0.04 m/s` 且实测 `|meas| < 0.008 m/s` 持续 `0.35 s` 触发，并判别左/右/前卡墙方位；
+     - **通道 2（零滞后雷达近距）**：前进时 `front_m < 0.14 m` 或向障碍侧运动且 `fl_m/fr_m < 0.13 m` 持续 `100 ms` 提前触发。
+   - **脱困状态机**：`BRAKE (100 ms)` → 检查 `rear_m`（`< 0.16 m` 禁止撞后墙，改 `PIVOT` 原地向空旷侧微摆 `450 ms`；空旷则 `BACKOFF` 以 `v = -0.09 m/s`、按卡墙侧叠加 `w = ±0.35 rad/s` 远离墙面斜退 `10 cm`，最长 `1.8 s` 且含倒车堵转保护）→ `SETTLE (150 ms)` → 上报诊断 `D,<ms>,MAZE_RECOVER,<cmd_id>,<reason>,<side>,<back_mm>` 并调用 `W4Maze_NotifyBump()` 切入重规划。
+   - 设 `1.0 s` 冷却期；`15 s` 内同区域（`< 0.25 m`）连续 3 次脱困仍卡死则停止输出并报 `WAIT,STUCK_LIMIT`（可随时由 `STOP`/`RETURN` 打断）。
+3. **碰墙临时障碍烙印 + `GOAL_BLOCKED` 终点安全吸附（`week4/Src/w4_maze.c`）**：
+   - `W4Maze_Poll()` 消费 `bump_pending`，在碰墙侧前方对应格（距当前车位 `>= 8 cm`，防止自锁 `START_BLOCKED`）写入 `state = 5` 临时墙格（2 圈真实穿透即可自动消退）并清空 `previous_len = 0`（取消旧路亲和力），立刻重规划绕行。
+   - 正向 `plan()` 遇 `GOAL_BLOCKED` 时，在 `0.35 m` 内搜索满足 `PHYSICAL_RADIUS = 0.15 m` 且偏向来路侧的最近安全点（最多尝试 3 个分离候选），发布路线并输出 `D,<ms>,GOAL_CLAMPED,...`；保留原始 `w4_nav.target_x/y`，若后续新扫描清除残影使原目标恢复安全，后台自动热切回原目标。
+4. **过弯防切角调优（`week4/Src/w4_noetic_motion.c`）**：
+   - `TRACK_TURN_SLOWDOWN_STOP_DEG` 由 `60°` 降至 `35°`（大弯先原地转正，不边冲边拐）；航向误差 `15°..35°` 时前瞻距离由 `0.18 m` 动态缩短至 `0.11 m`。
+
+### 验证、构建与板上烧录校验
+
+- **Cortex-M4 仿真回归（`tests/navigation/test_maze.c` 新增阶段 16–19）**：
+  - 全部 **15/15 组** Cortex-M4 仿真套件通过（`navigation_maze` 全部 19 个阶段通过，含左轮卡死斜退绕行、后墙 12 cm 禁退防撞、连续 3 次卡死熔断与 `STOP` 响应、终点在墙内自动吸附到达与封闭盒 `GOAL_BLOCKED` 保持）。
+  - 闭环最小净距进一步提升：`board=0.253 m`（原 `0.251 m`）、`poles=0.233 m`、`maze=0.229 m`（原 `0.221 m`）、`dynamic=0.194 m`，全程 `fault=0`。
+- **完整 ARM 生产构建**：70 源文件通过，无新增警告；`text=116976`、`data=916`、`bss=122592`（较上一版仅增 168 B BSS）。
+  - 固件输出：`codingday4_work/firmware_source/build/bump_backoff_recovery/Week4_Integrated.hex`
+  - HEX SHA256：`0e30a8a2bc7cb7afe70e1741b579c4d90a6cde5309bb727c08e2d870fcc8dacc`
+  - ELF SHA256：`6a2ffd858c7345b4501814ff7f813d069d85c4b5f09b2ac6e572bd26fb753f07`
+- **板上烧录与独立读回校验（2026-11-29 16:03）**：
+  - 连接 ST-LINK SN `0674FF545155657067032031`（STM32F446xx，3.23 V），预检 PWM 为 0，完整备份 524,288 字节原片上 Flash 至 `build/bump_backoff_recovery/before_flash.bin`。
+  - `mode=UR reset=HWrst -w ... -v -rst` 烧录并复位成功（`Download verified successfully`）。
+  - 独立 HOTPLUG 读回 `build/bump_backoff_recovery/readback_20261129.bin`，逐字节核对全部 **117,892** 个有效 HEX 字节，**差异 0**；读回确认 TIM4 (`0x40000834`) 与 TIM12 (`0x40001834`) 四路 PWM 比较寄存器全为 `0x00000000`。
+  - 下一步可在宽通道先手动轻挡单侧车轮验证斜退绕行与万向轮表现，再开展贴墙终点和迷宫实车联调。

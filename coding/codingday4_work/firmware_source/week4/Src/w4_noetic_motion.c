@@ -11,10 +11,11 @@
 #define PATH_SEARCH_FORWARD_WINDOW 20
 #define PATH_MIN_SEG_LEN_M 0.002f
 #define TRACK_LOOKAHEAD_DIST_M 0.18f
+#define TRACK_LOOKAHEAD_CORNER_M 0.11f
 #define TRACK_HEADING_KP (w4_config.heading_kp)
 #define TRACK_MAX_YAW_RATE_DEG_S (w4_config.max_w*180.0f/W4_PI)
 #define TRACK_TURN_SLOWDOWN_START_DEG 10.0f
-#define TRACK_TURN_SLOWDOWN_STOP_DEG 60.0f
+#define TRACK_TURN_SLOWDOWN_STOP_DEG 35.0f
 #define TRACK_GOAL_SLOWDOWN_DIST_M 0.25f
 #define TRACK_GOAL_STOP_DIST_M (w4_config.position_tol)
 #define TRACK_MIN_LINEAR_M_S 0.08f
@@ -259,6 +260,18 @@ static TrackingCommand Motion_Build_Tracking_Command(const RobotState_t* current
                                                                        s_track_direction);
 
     abs_heading_error_deg = Motion_Abs(cmd.heading_error_deg);
+
+    /* Dynamically shorten lookahead on sharp bends (15..35 deg) so differential
+       drive does not cut across inner maze corners and snag tires. */
+    if (abs_heading_error_deg > 15.0f) {
+        float t = Motion_Clamp((abs_heading_error_deg - 15.0f) / 20.0f, 0.0f, 1.0f);
+        motion_lookahead = TRACK_LOOKAHEAD_DIST_M - t * (TRACK_LOOKAHEAD_DIST_M - TRACK_LOOKAHEAD_CORNER_M);
+        cmd.lookahead_point = Motion_Select_Lookahead_Point(s_progress_s_m);
+        lookahead_body_point = Motion_MapPoint_To_BodyFrame(current_robot_state, &cmd.lookahead_point);
+        cmd.heading_error_deg = Motion_Compute_Heading_Error_For_Direction(&lookahead_body_point,
+                                                                           s_track_direction);
+        abs_heading_error_deg = Motion_Abs(cmd.heading_error_deg);
+    }
 
     // 计算角速度（无论是正走还是倒车，算出的有效偏差可以直接乘Kp）
     cmd.yaw_rate_cmd_deg_s = TRACK_HEADING_KP * cmd.heading_error_deg;

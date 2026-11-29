@@ -272,10 +272,11 @@ static void test_planner_edges(void) {
     assert(w4_nav.state==W4_ARRIVED);
     reset_run();
     for(unsigned i=0;i<4;++i) room_scan(true);
+    /* Goal directly on a thin board with open approach space clamps safely instead of stalling forever. */
     send("MAZE,0,0.55\n"); W4Path_Poll(); W4Path_Poll();
-    assert(w4_nav.state==W4_PLANNING && w4_nav.fault==0);
-    assert(strstr(test_ack,"WAIT,GOAL_BLOCKED"));
-    assert(test_pwm_l==0 && test_pwm_r==0);
+    assert(strstr(test_ack,"MAZE_ACCEPTED"));
+    assert(W4Maze_GoalClamped());
+    assert(W4Maze_RouteCount()>=2);
     /* Transient IMU dropout must NOT trigger FAULT 1 in MAZE mode (dual encoders continue). */
     reset_run(); scan(false); scan(false);
     send("MAZE,0,0.8\n"); W4Path_Poll(); W4Path_Poll();
@@ -473,9 +474,11 @@ static void test_narrow_and_near_wall(void) {
     assert(W4Maze_RouteCount()>=2);
     reset_run();
     for(unsigned i=0;i<4;++i) room_scan(true);
+    /* 9 cm from wall (y=0.46) clamps safely to an approach-side point >= 15 cm clear. */
     send("MAZE,0,0.46\n"); W4Path_Poll(); W4Path_Poll();
-    assert(w4_nav.state==W4_PLANNING && w4_nav.fault==0);
-    assert(strstr(test_ack,"WAIT,GOAL_BLOCKED"));
+    assert(strstr(test_ack,"MAZE_ACCEPTED"));
+    assert(W4Maze_GoalClamped());
+    assert(W4Maze_RouteCount()>=2);
     /* 2. Narrow corridor (walls at x=+/-0.22 m, grid cols CENTER+/-2):
        must plan, avoid false inflation block, and traverse cleanly to (0,0.95). */
     reset_run();
@@ -507,18 +510,16 @@ static void test_goal_ghost_recovery(void) {
     reset_run();
     for(unsigned i=0;i<5;++i) { test_ms+=100; W4Control_Step(test_ms); room_scan(true); }
     send("MAZE,0,0.55\n"); W4Path_Poll(); W4Path_Poll();
-    assert(strstr(test_ack,"WAIT,GOAL_BLOCKED"));
+    assert(strstr(test_ack,"MAZE_ACCEPTED") && W4Maze_GoalClamped());
     unsigned id=w4_nav.cmd_id;
-    /* A real wall persists and keeps the motors off. */
-    for(unsigned i=0;i<10;++i) {
-        test_ms+=100; W4Control_Step(test_ms); room_scan(true);
-        assert(w4_nav.state==W4_PLANNING && test_pwm_l==0 && test_pwm_r==0);
-    }
-    /* Clear evidence removes a false layer; resume the SAME requested goal.
-       Never erase a goal neighbourhood or silently move the destination. */
-    for(unsigned i=0;i<12 && w4_nav.state!=W4_TRACKING;++i) {
+    test_ms+=10; W4Control_Step(test_ms);
+    assert(w4_nav.state==W4_TRACKING && w4_nav.target_x==0 && w4_nav.target_y==0.55f);
+    /* Once clear scans erode the ghost wall, background replanning upgrades back
+       to the exact original goal without clamping. */
+    for(unsigned i=0;i<12 && W4Maze_GoalClamped();++i) {
         test_ms+=100; W4Control_Step(test_ms); room_scan(false); W4Path_Poll();
     }
+    assert(!W4Maze_GoalClamped());
     assert(w4_nav.state==W4_TRACKING && w4_nav.cmd_id==id);
     assert(w4_nav.target_x==0 && w4_nav.target_y==0.55f && w4_nav.fault==0);
     reset_run();
@@ -574,6 +575,169 @@ static void test_five_metre_targets(void) {
     reset_run();
 }
 
+/* Stage 16: Simulated left-tire snag triggers brake -> backoff (10 cm) ->
+   temporary bump obstacle stamp -> replan around the snag -> arrive safely. */
+static void test_bump_stall_backoff_replan(void) {
+    reset_run();
+    for(unsigned i=0;i<4;++i) room_scan(false);
+    send("MAZE,0,1.00\n"); W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED"));
+    float counts_l=test_left_count,counts_r=test_right_count,vl=0,vr=0;
+    bool snagged=false, backed_up=false;
+    float peak_y_before_back=0.0f;
+    for(unsigned tick=0;tick<5000 && w4_nav.state!=W4_ARRIVED;++tick) {
+        maze_test_tick=tick;
+        /* Invisible low lip snags the left tire on forward push inside a small patch. */
+        bool hit_lip=(w4_nav.pose.y_m>=0.34f && w4_nav.pose.y_m<=0.44f &&
+                      w4_nav.pose.x_m>=-0.06f && w4_nav.pose.x_m<=0.06f &&
+                      test_pwm_r<0.0f); /* rear-forward: physical right = logical left forward is negative PWM */
+        if(hit_lip) {
+            snagged=true;
+            if(w4_nav.pose.y_m>peak_y_before_back) peak_y_before_back=w4_nav.pose.y_m;
+            vl=0.0f; /* logical left (= physical right, test_pwm_r) stalled! */
+            vr=0.0f; /* chassis pinned against snag */
+        } else {
+            vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+            vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        }
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10;
+        W4Control_Step(test_ms);
+        if(snagged && peak_y_before_back-w4_nav.pose.y_m>=0.07f) backed_up=true;
+        if(tick%20==0) room_scan(false);
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+    }
+    assert(snagged && backed_up);
+    assert(w4_nav.state==W4_ARRIVED && hypotf(w4_nav.pose.x_m,w4_nav.pose.y_m-1.00f)<0.08f);
+    assert(test_pwm_l==0 && test_pwm_r==0);
+    reset_run();
+}
+
+/* Stage 17: Close rear wall (< 16 cm) must prevent reversing into the wall during recovery. */
+static void close_rear_scan(void) {
+    float y=w4_nav.pose.y_m;
+    for(int deg=0;deg<360;deg+=3) {
+        float a=w4_nav.pose.theta_rad-deg*W4_PI/180.0f;
+        float s=sinf(a);
+        float d=1.5f;
+        /* Solid wall just 12 cm behind y = 0.0 (at y = -0.12 m). */
+        if(s<-0.001f) {
+            float t=(-0.12f-y)/s;
+            if(t>0.05f) d=fminf(d,t);
+        }
+        W4Maze_Point((float)deg,1000.0f*d,12,deg==0,test_ms);
+    }
+    W4Path_Poll();
+}
+static void test_rear_wall_blocks_backoff(void) {
+    reset_run();
+    for(unsigned i=0;i<4;++i) { test_ms+=100; W4Control_Step(test_ms); close_rear_scan(); }
+    send("MAZE,0,0.80\n"); W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED"));
+    float counts_l=test_left_count,counts_r=test_right_count,vl=0,vr=0;
+    float min_y=0.0f;
+    bool recovered=false;
+    for(unsigned tick=0;tick<220;++tick) {
+        /* Jam both wheels for first 70 ticks (0.7 s) while rear wall is only 12 cm behind. */
+        if(tick<70) {
+            vl=0.0f; vr=0.0f;
+        } else {
+            vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+            vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        }
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10;
+        W4Control_Step(test_ms);
+        if(w4_nav.pose.y_m<min_y) min_y=w4_nav.pose.y_m;
+        if(tick%10==0) close_rear_scan();
+        W4Path_Poll();
+        if(tick>70 && fabsf(W4Wrap(w4_nav.pose.theta_rad-W4_PI/2))>0.03f) recovered=true;
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+    }
+    /* Must NOT have backed into the rear wall at y = -0.12 m. */
+    assert(min_y>-0.03f);
+    assert(recovered);
+    reset_run();
+}
+
+/* Stage 18: Repeated unrecoverable jams latch WAIT,STUCK_LIMIT and yield to STOP. */
+static void test_stuck_limit_and_stop(void) {
+    reset_run();
+    for(unsigned i=0;i<4;++i) room_scan(false);
+    send("MAZE,0,0.90\n"); W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED"));
+    bool hit_limit=false;
+    for(unsigned tick=0;tick<1500 && !hit_limit;++tick) {
+        /* Wheels permanently locked: encoders never move. */
+        test_ms+=10;
+        W4Control_Step(test_ms);
+        if(tick%20==0) room_scan(false);
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+        if(strstr(test_ack,"WAIT,STUCK_LIMIT")) hit_limit=true;
+    }
+    assert(hit_limit);
+    assert(w4_nav.state==W4_PLANNING && test_pwm_l==0 && test_pwm_r==0);
+    send("STOP\n"); W4Control_Step(test_ms); W4Path_Poll();
+    assert(w4_nav.state==W4_STOPPED && test_pwm_l==0 && test_pwm_r==0);
+    reset_run();
+}
+
+/* Stage 19: Goal inside/near wall clamps to nearest safe approach point and arrives cleanly;
+   deeply walled-off goal (> 35 cm inside obstacles) still reports WAIT,GOAL_BLOCKED. */
+static void test_goal_clamping_closed_loop(void) {
+    reset_run();
+    for(unsigned i=0;i<4;++i) room_scan(true);
+    send("MAZE,0,0.55\n"); W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED") && W4Maze_GoalClamped());
+    float counts_l=test_left_count,counts_r=test_right_count,vl=0,vr=0;
+    for(unsigned tick=0;tick<3000 && w4_nav.state!=W4_ARRIVED;++tick) {
+        vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+        vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10;
+        W4Control_Step(test_ms);
+        if(tick%20==0) room_scan(true);
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+        /* Must keep safe clearance from the board at y = 0.55 m. */
+        float side=fmaxf(0,fabsf(w4_nav.pose.x_m)-0.20f);
+        float ahead=0.55f-w4_nav.pose.y_m;
+        assert(hypotf(side,ahead)>=0.15f);
+    }
+    assert(w4_nav.state==W4_ARRIVED);
+    assert(w4_nav.pose.y_m>=0.25f && w4_nav.pose.y_m<=0.42f);
+    assert(test_pwm_l==0 && test_pwm_r==0);
+    /* Deeply blocked goal: closed 28x28 cm box around origin so no reachable safe
+       cell (>= 15 cm clearance) exists inside or across the walls -> WAIT,GOAL_BLOCKED. */
+    reset_run();
+    for(unsigned i=0;i<4;++i) {
+        for(int deg=0;deg<360;deg+=3) {
+            float a=w4_nav.pose.theta_rad-deg*W4_PI/180.0f;
+            float c=cosf(a),s=sinf(a);
+            float d=fminf(fabsf(c)>0.001f?0.14f/fabsf(c):10.0f,
+                          fabsf(s)>0.001f?0.14f/fabsf(s):10.0f);
+            W4Maze_Point((float)deg,1000.0f*d,12,deg==0,test_ms);
+        }
+        test_ms+=100; W4Control_Step(test_ms); W4Path_Poll();
+    }
+    send("MAZE,0,0.14\n"); W4Path_Poll(); W4Path_Poll();
+    assert(w4_nav.state==W4_PLANNING && w4_nav.fault==0);
+    assert(strstr(test_ack,"WAIT,GOAL_BLOCKED"));
+    assert(test_pwm_l==0 && test_pwm_r==0);
+    reset_run();
+}
+
 #ifndef TEST_STAGE
 #define TEST_STAGE 0
 #endif
@@ -607,6 +771,10 @@ int main(void) {
     if(TEST_STAGE==0 || TEST_STAGE==13) { maze_test_stage=13; test_narrow_and_near_wall(); }
     if(TEST_STAGE==0 || TEST_STAGE==14) { maze_test_stage=14; test_goal_ghost_recovery(); }
     if(TEST_STAGE==0 || TEST_STAGE==15) { maze_test_stage=15; test_adjacent_far_ghost(); }
+    if(TEST_STAGE==0 || TEST_STAGE==16) { maze_test_stage=16; test_bump_stall_backoff_replan(); }
+    if(TEST_STAGE==0 || TEST_STAGE==17) { maze_test_stage=17; test_rear_wall_blocks_backoff(); }
+    if(TEST_STAGE==0 || TEST_STAGE==18) { maze_test_stage=18; test_stuck_limit_and_stop(); }
+    if(TEST_STAGE==0 || TEST_STAGE==19) { maze_test_stage=19; test_goal_clamping_closed_loop(); }
     reset_run(); assert(!W4Maze_Fresh(test_ms));
     return 0;
 }

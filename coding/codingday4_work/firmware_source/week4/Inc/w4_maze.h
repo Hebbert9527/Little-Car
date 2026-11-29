@@ -16,6 +16,19 @@ void W4Maze_RequestReplan(void);
 bool W4Maze_HasNewRoute(uint32_t id,uint32_t loaded_seq);
 bool W4Maze_LoadRoute(uint32_t id,const W4Pose *pose,bool hot_swap,uint32_t *loaded_seq);
 W4NoeticCommand W4Maze_Track(const W4Pose *pose,float speed,float dt);
+typedef struct {
+    float front_m; /* +/-35 deg ahead */
+    float fl_m;    /* +25..+85 deg (left-front tire flank) */
+    float fr_m;    /* -85..-25 deg (right-front tire flank) */
+    float rear_m;  /* 145..215 deg behind (reverse safety) */
+    uint32_t stamp_ms;
+    bool valid;
+} W4MazeProximity;
+
+bool W4Maze_GetProximity(W4MazeProximity *out,uint32_t now_ms);
+/* side: -1 = left bump, +1 = right bump, 0 = front/center bump. */
+void W4Maze_NotifyBump(const W4Pose *bump_pose,int8_t side);
+bool W4Maze_GoalClamped(void);
 unsigned W4Maze_RouteCount(void);
 unsigned W4Maze_TrailCount(void);
 #endif

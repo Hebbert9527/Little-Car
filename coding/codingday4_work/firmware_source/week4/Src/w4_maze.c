@@ -70,6 +70,23 @@ static bool aim_valid;
 static float route_offset_x,route_offset_y;
 static unsigned route_number;
 
+/* Real-time 4-sector proximity from raw LiDAR scans (2nd-nearest point per
+   sector rejects single-ray outliers while keeping zero-lag wall awareness). */
+typedef struct { float min1[4],min2[4]; uint32_t epoch; } ProxAccum;
+static ProxAccum prox_acc;
+static W4MazeProximity prox_pub;
+static uint32_t prox_pub_epoch;
+
+/* Bump stamp passed from W4ControlTask -> W4PathTask after backoff recovery. */
+static volatile bool bump_pending;
+static float bump_x,bump_y,bump_theta;
+static int8_t bump_side;
+
+/* Goal safe clamping state when user target falls inside/within 15 cm of a wall. */
+static volatile bool goal_clamped;
+static float clamped_goal_x,clamped_goal_y;
+#define GOAL_CLAMP_MAX_R_M 0.35f
+
 /* Compact ICP reference cloud in mm (4 bytes/point, fits 240 beams in 960 B). */
 typedef struct { int16_t x_mm,y_mm; } PointMm;
 static PointMm reference[BEAMS];
@@ -93,7 +110,48 @@ bool W4Maze_Fresh(uint32_t now) { return fresh && scan_epoch==epoch && now-last_
 bool W4Maze_ImmediateBlocked(void) { return immediate_blocked; }
 bool W4Maze_FinalLeg(void) { return final_leg; }
 void W4Maze_RequestReplan(void) { need_leg=true; }
+bool W4Maze_GoalClamped(void) { return goal_clamped; }
 unsigned W4Maze_TrailCount(void) { return trail_len; }
+
+static void prox_clear(ProxAccum *a,uint32_t ep) {
+    for(unsigned s=0;s<4;++s) { a->min1[s]=9.99f; a->min2[s]=9.99f; }
+    a->epoch=ep;
+}
+static void prox_add(ProxAccum *a,unsigned s,float d) {
+    if(d<a->min1[s]) { a->min2[s]=a->min1[s]; a->min1[s]=d; }
+    else if(d<a->min2[s]) { a->min2[s]=d; }
+}
+static float prox_pick(const ProxAccum *a,unsigned s) {
+    return a->min2[s]<9.0f ? a->min2[s] : a->min1[s];
+}
+bool W4Maze_GetProximity(W4MazeProximity *out,uint32_t now_ms) {
+    if(!out) return false;
+    uint32_t key=W4Port_Lock();
+    W4MazeProximity snap=prox_pub;
+    uint32_t pe=prox_pub_epoch;
+    uint32_t ep=epoch;
+    W4Port_Unlock(key);
+    if(!snap.valid || pe!=ep || now_ms-snap.stamp_ms>500U) {
+        *out=(W4MazeProximity){9.99f,9.99f,9.99f,9.99f,0,false};
+        return false;
+    }
+    *out=snap;
+    return true;
+}
+void W4Maze_NotifyBump(const W4Pose *bump_pose,int8_t side) {
+    if(!bump_pose || !isfinite(bump_pose->x_m) || !isfinite(bump_pose->y_m) ||
+       !isfinite(bump_pose->theta_rad)) return;
+    uint32_t key=W4Port_Lock();
+    bump_x=bump_pose->x_m;
+    bump_y=bump_pose->y_m;
+    bump_theta=bump_pose->theta_rad;
+    bump_side=side;
+    bump_pending=true;
+    route_ready=false;
+    immediate_blocked=false;
+    need_leg=true;
+    W4Port_Unlock(key);
+}
 
 static void trail_reset(void) {
     trail_x[0]=0; trail_y[0]=0; trail_len=1;
@@ -130,12 +188,17 @@ void W4Maze_Begin(uint32_t id,bool returning) {
     active=id; returning_mode=returning; ack_pending=true;
     immediate_blocked=false; blocked_streak=0; previous_len=0; route_number=0;
     waiting_for_route=false; route_ready=false; route_is_trail_fallback=false; need_leg=true;
+    goal_clamped=false;
+    uint32_t key=W4Port_Lock();
+    bump_pending=false;
+    W4Port_Unlock(key);
     plan_stamp=W4Port_Millis()-300U; last_plan_scan=UINT32_MAX;
 }
 /* Called by the control task when the odometry origin changes. */
 void W4Maze_Reset(void) {
     ++epoch; active=0; fresh=false; route_ready=false; route_is_trail_fallback=false; aim_valid=false;
     immediate_blocked=false; returning_mode=false; blocked_streak=0;
+    goal_clamped=false; bump_pending=false; prox_pub.valid=false;
 }
 
 static void scan_clear(Scan *s,uint32_t ep) {
@@ -149,12 +212,23 @@ void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now)
         if(synchronized && accumulating.epoch==epoch && accumulating.count>=24 &&
            now-scan_start<=600U) {
             accumulating.stamp=now;
+            W4MazeProximity next_prox={
+                .front_m=prox_pick(&prox_acc,0),
+                .fl_m=prox_pick(&prox_acc,1),
+                .fr_m=prox_pick(&prox_acc,2),
+                .rear_m=prox_pick(&prox_acc,3),
+                .stamp_ms=now,
+                .valid=true
+            };
             uint32_t key=W4Port_Lock();
             published=accumulating;
             ready=true;
+            prox_pub=next_prox;
+            prox_pub_epoch=accumulating.epoch;
             W4Port_Unlock(key);
         }
         scan_clear(&accumulating,epoch);
+        prox_clear(&prox_acc,epoch);
         scan_start=now;
         synchronized=true;
     }
@@ -162,6 +236,17 @@ void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now)
     /* Bench telemetry showed a weak, repeating return near 0.33 m.
        Drop it before choosing a beam and do not clear space along it. */
     if(quality<=4 && mm>=300.0f && mm<=390.0f) return;
+    float distance=fminf(mm*0.001f-W4_LIDAR_RANGE_OFFSET_M,6.0f);
+    if(distance<0.05f) return;
+    /* Update raw body-frame 4-sector proximity before angular binning so tight
+       obstacles always trigger even if another ray already filled the bin. */
+    float rel_deg=(float)W4_C1_ANGLE_SIGN*angle;
+    while(rel_deg>180.0f) rel_deg-=360.0f;
+    while(rel_deg<=-180.0f) rel_deg+=360.0f;
+    if(fabsf(rel_deg)<=35.0f) prox_add(&prox_acc,0,distance);
+    if(rel_deg>=25.0f && rel_deg<=85.0f) prox_add(&prox_acc,1,distance);
+    if(rel_deg<=-25.0f && rel_deg>=-85.0f) prox_add(&prox_acc,2,distance);
+    if(fabsf(rel_deg)>=145.0f) prox_add(&prox_acc,3,distance);
     unsigned bin=(unsigned)(angle*((float)BEAMS/360.0f));
     if(bin>=BEAMS) bin=BEAMS-1U;
     Ray *r=&accumulating.ray[bin];
@@ -169,8 +254,6 @@ void W4Maze_Point(float angle,float mm,unsigned quality,bool start,uint32_t now)
     W4Pose p;
     if(!W4Pose_GetSnapshot(&p)||!p.valid||now-p.stamp_ms>200) return;
     float a=p.theta_rad+W4_C1_ANGLE_SIGN*angle*(W4_PI/180.0f);
-    float distance=fminf(mm*0.001f-W4_LIDAR_RANGE_OFFSET_M,6.0f);
-    if(distance<0.05f) return;
     float c=cosf(p.theta_rad),s=sinf(p.theta_rad);
     float ox=p.x_m+c*W4_C1_FORWARD_OFFSET_M-s*W4_C1_LEFT_OFFSET_M;
     float oy=p.y_m+s*W4_C1_FORWARD_OFFSET_M+c*W4_C1_LEFT_OFFSET_M;
@@ -373,12 +456,85 @@ static void commit_route(const Point2D *src,unsigned length) {
     route_len=length;
     route_seq=route_seq+1U;
 }
+/* Collect up to 3 well-separated safe goal candidates within GOAL_CLAMP_MAX_R_M
+   when the requested goal lies inside or within PHYSICAL_RADIUS of a wall.
+   Prefers closest to the requested goal, biased toward the robot's approach side. */
+static unsigned find_safe_goals(Point2D start,Point2D goal,Point2D out_cands[3]) {
+    int gcx=(int)floorf(goal.x/CELL_M), gcy=(int)floorf(goal.y/CELL_M);
+    int r_cells=(int)ceilf(GOAL_CLAMP_MAX_R_M/CELL_M);
+    float best_score[3]={1e9f,1e9f,1e9f};
+    unsigned count=0;
+    for(int dx=-r_cells;dx<=r_cells;++dx) {
+        for(int dy=-r_cells;dy<=r_cells;++dy) {
+            int nx=gcx+dx, ny=gcy+dy;
+            if(nx<0 || nx>=WIDTH || ny<0 || ny>=WIDTH) continue;
+            Point2D cand={(nx+0.5f)*CELL_M,(ny+0.5f)*CELL_M};
+            float d_goal=hypotf(cand.x-goal.x,cand.y-goal.y);
+            if(d_goal>GOAL_CLAMP_MAX_R_M+0.005f) continue;
+            if(check_collision(&planner_map,cand,PHYSICAL_RADIUS,false)) continue;
+            float d_start=hypotf(cand.x-start.x,cand.y-start.y);
+            /* Slight extra penalty if inside PATH_CLEARANCE_RADIUS so A* prefers
+               cleanly reachable cells; approach-side bias avoids jumping behind walls. */
+            float tight_pen=check_collision(&planner_map,cand,PATH_CLEARANCE_RADIUS,false)?0.04f:0.0f;
+            float score=d_goal+0.15f*d_start+tight_pen;
+            /* Keep up to 3 distinct candidates (spaced >= 0.09 m apart). */
+            bool merged=false;
+            for(unsigned k=0;k<count;++k) {
+                if(hypotf(cand.x-out_cands[k].x,cand.y-out_cands[k].y)<0.09f) {
+                    if(score<best_score[k]) { out_cands[k]=cand; best_score[k]=score; }
+                    merged=true;
+                    break;
+                }
+            }
+            if(merged) continue;
+            if(count<3U) {
+                out_cands[count]=cand; best_score[count]=score; ++count;
+            } else {
+                unsigned worst=0;
+                for(unsigned k=1;k<3U;++k) if(best_score[k]>best_score[worst]) worst=k;
+                if(score<best_score[worst]) { out_cands[worst]=cand; best_score[worst]=score; }
+            }
+        }
+    }
+    /* Sort ascending by score. */
+    for(unsigned i=0;i<count;++i) {
+        for(unsigned j=i+1;j<count;++j) {
+            if(best_score[j]<best_score[i]) {
+                float ts=best_score[i]; best_score[i]=best_score[j]; best_score[j]=ts;
+                Point2D tp=out_cands[i]; out_cands[i]=out_cands[j]; out_cands[j]=tp;
+            }
+        }
+    }
+    return count;
+}
 static bool plan(float x,float y,float gx,float gy,bool is_return) {
     Point2D start={x+planner_origin,y+planner_origin};
     Point2D goal={gx+planner_origin,gy+planner_origin};
+    Point2D effective_goal=goal;
+    bool clamped=false;
     bool start_grazing=check_collision(&planner_map,start,PHYSICAL_RADIUS,is_return);
     int count=astar_plan(&planner_map,start,goal,previous_path,(int)previous_len,is_return,raw_path);
-    if(count<2) { plan_failure=W4Planner_FailureReason(); return false; }
+    if(count<2) {
+        plan_failure=W4Planner_FailureReason();
+        if(!is_return && plan_failure && !strcmp(plan_failure,"GOAL_BLOCKED") &&
+           check_collision(&planner_map,goal,PHYSICAL_RADIUS,false)) {
+            Point2D cands[3];
+            unsigned nc=find_safe_goals(start,goal,cands);
+            for(unsigned ci=0;ci<nc;++ci) {
+                int c_count=astar_plan(&planner_map,start,cands[ci],previous_path,
+                                       (int)previous_len,false,raw_path);
+                if(c_count>=2 && route_safe(raw_path,(unsigned)c_count,false,start_grazing)) {
+                    count=c_count;
+                    effective_goal=cands[ci];
+                    clamped=true;
+                    plan_failure=NULL;
+                    break;
+                }
+            }
+            if(!clamped) plan_failure="GOAL_BLOCKED";
+        }
+        if(count<2) return false;
+    }
     if(!route_safe(raw_path,(unsigned)count,is_return,start_grazing)) {
         plan_failure="PATH_COLLISION"; return false;
     }
@@ -390,7 +546,7 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
     int length=generate_safe_corner_path(&planner_map,raw_path,smooth,0.5f,0.05f,is_return,cand);
     /* Upstream bounded buffers can truncate a long path: never call that arrival.
        Check the endpoint and every connecting segment; fall back to raw A*. */
-    if(length<2 || hypotf(cand[length-1].x-goal.x,cand[length-1].y-goal.y)>0.001f ||
+    if(length<2 || hypotf(cand[length-1].x-effective_goal.x,cand[length-1].y-effective_goal.y)>0.001f ||
        !route_safe(cand,(unsigned)length,is_return,start_grazing)) {
         length=(int)previous_len;
         cand=previous_path;
@@ -403,6 +559,9 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
         raw_path[i].x=cand[i].x-(planner_origin+route_offset_x);
         raw_path[i].y=cand[i].y-(planner_origin+route_offset_y);
     }
+    goal_clamped=clamped;
+    clamped_goal_x=effective_goal.x-(planner_origin+route_offset_x);
+    clamped_goal_y=effective_goal.y-(planner_origin+route_offset_y);
     commit_route(raw_path,(unsigned)length);
     return true;
 }
@@ -519,6 +678,41 @@ static void report_goal_block(const W4NavSnapshot *n,uint32_t now) {
         nearest<1e8f?lroundf(sqrtf(nearest)*1000):-1L,gi>=0 && occupied(gi)?1U:0U);
     if(len>0 && len<(int)sizeof line) (void)W4Telemetry_SubmitLine(line,(uint16_t)len);
 }
+/* Stamp a temporary confirmed wall cell where the chassis/tire just bumped so
+   the immediate replan routes around that corner instead of repeating the impact.
+   Uses state=5 (2 clean pass-through scans to clear) and never stamps within
+   8 cm of the robot's current pose so START_BLOCKED cannot be self-inflicted. */
+static void apply_bump_stamp(float cur_x,float cur_y,float bx,float by,float bth,int8_t side) {
+    float fx=cosf(bth), fy=sinf(bth);
+    float lx=-fy, ly=fx;
+    float fwd=(side==0)?0.13f:0.11f;
+    float lat=(side<0)?0.09f:(side>0)?-0.09f:0.0f;
+    float cx_m=bx+fx*fwd+lx*lat+offset_x;
+    float cy_m=by+fy*fwd+ly*lat+offset_y;
+    float px_m=cur_x+offset_x, py_m=cur_y+offset_y;
+    const float offsets[2][2]={{0.0f,0.0f},{0.05f,0.0f}};
+    for(unsigned k=0;k<2;++k) {
+        float wx=cx_m+fx*offsets[k][0]+lx*offsets[k][1];
+        float wy=cy_m+fy*offsets[k][0]+ly*offsets[k][1];
+        if(hypotf(wx-px_m,wy-py_m)<0.08f) continue;
+        int idx=index_at(wx,wy);
+        if(idx<0) continue;
+        unsigned st=map_state(&planner_map,idx);
+        if(st<5U) {
+            map_set_state(&planner_map,idx,5U);
+            if(st<4U) {
+                unsigned row=(unsigned)idx%WIDTH;
+                changed_rows[row/8]|=(uint8_t)(1U<<(row%8));
+            }
+        }
+    }
+    previous_len=0;
+    blocked_streak=0;
+    waiting_for_route=false;
+    last_plan_scan=UINT32_MAX;
+    plan_stamp=W4Port_Millis()-1500U;
+    need_leg=true;
+}
 void W4Maze_Poll(const W4NavSnapshot *n) {
     static uint32_t map_epoch;
     static uint32_t last_path_tx;
@@ -528,7 +722,7 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
         memset(changed_rows,0,sizeof changed_rows);
         offset_x=offset_y=0; reference_count=0; have_prev_scan_pose=false; map_epoch=version;
         previous_len=0; route_ready=false; route_is_trail_fallback=false; aim_valid=false;
-        immediate_blocked=false; blocked_streak=0;
+        immediate_blocked=false; blocked_streak=0; goal_clamped=false;
         trail_reset();
     }
     if(n->pose.valid) {
@@ -585,8 +779,29 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
             } else {
                 blocked_streak=0;
                 if(W4Noetic_OffPath()) need_leg=true;
+                /* If we previously clamped the goal due to a wall/ghost, upgrade back
+                   to the exact user target as soon as the original goal clears. */
+                if(goal_clamped && !returning_mode) {
+                    Point2D orig={n->target_x+offset_x+planner_origin,
+                                  n->target_y+offset_y+planner_origin};
+                    if(!check_collision(&planner_map,orig,PHYSICAL_RADIUS,false))
+                        need_leg=true;
+                }
             }
         }
+    }
+    bool got_bump=false;
+    float bx=0.0f,by=0.0f,bth=0.0f;
+    int8_t bside=0;
+    key=W4Port_Lock();
+    if(bump_pending) {
+        got_bump=true;
+        bx=bump_x; by=bump_y; bth=bump_theta; bside=bump_side;
+        bump_pending=false;
+    }
+    W4Port_Unlock(key);
+    if(got_bump && n->pose.valid && W4Maze_Active(n->cmd_id)) {
+        apply_bump_stamp(n->pose.x_m,n->pose.y_m,bx,by,bth,bside);
     }
     /* Keep serving the persistent map even while IMU/LiDAR are recovering. */
     publish_row(version);
@@ -657,6 +872,13 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     int len=snprintf(line,sizeof line,"D,%lu,MAZE_ROUTE,%lu,%u,%u\n",
         (unsigned long)now,(unsigned long)n->cmd_id,route_number,route_len);
     if(len>0 && len<(int)sizeof line) W4Telemetry_SubmitLine(line,(uint16_t)len);
+    if(goal_clamped) {
+        int clen=snprintf(line,sizeof line,"D,%lu,GOAL_CLAMPED,%lu,%ld,%ld,%ld,%ld\n",
+            (unsigned long)now,(unsigned long)n->cmd_id,
+            lroundf(n->target_x*1000.0f),lroundf(n->target_y*1000.0f),
+            lroundf(clamped_goal_x*1000.0f),lroundf(clamped_goal_y*1000.0f));
+        if(clen>0 && clen<(int)sizeof line) (void)W4Telemetry_SubmitLine(line,(uint16_t)clen);
+    }
     publish_path_telemetry(now,n->cmd_id);
     last_path_tx=now;
     if(ack_pending) {

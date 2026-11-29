@@ -1,6 +1,7 @@
 #include "w4_nav.h"
 #ifdef W4_MAZE
 #include "w4_maze.h"
+#include <stdio.h>
 #endif
 #include "w4_rtos.h"
 #include "w4_runtime.h"
@@ -29,6 +30,24 @@ static W4Pid heading_pid;
 #ifdef W4_MAZE
 static bool maze_loaded;
 static uint32_t maze_route_seq;
+typedef enum {
+    MAZE_REC_NONE = 0,
+    MAZE_REC_BRAKE,
+    MAZE_REC_BACKOFF,
+    MAZE_REC_PIVOT,
+    MAZE_REC_SETTLE
+} MazeRecoverState;
+static MazeRecoverState maze_rec_state;
+static uint32_t maze_rec_since,maze_rec_cooldown_until,maze_track_start_ms;
+static uint32_t maze_prox_since,maze_rec_window_ms,maze_stuck_report_ms;
+static float maze_rec_start_x,maze_rec_start_y,maze_rec_back_dist;
+static float maze_rec_bump_x,maze_rec_bump_y,maze_rec_bump_theta;
+static float maze_rec_last_x,maze_rec_last_y;
+static float maze_rec_pivot_dir;
+static float maze_stall_time[2];
+static uint8_t maze_rec_attempts,maze_rec_reason;
+static int8_t maze_rec_side;
+static bool maze_stuck_latched;
 #endif
 static float stall_time[2],distance_travelled;
 #ifdef W4_REAR_FORWARD
@@ -67,6 +86,18 @@ static void stop_control(void) {
 #ifdef W4_MAZE
     maze_loaded=false;
     maze_route_seq=0;
+    maze_rec_state=MAZE_REC_NONE;
+    maze_rec_attempts=0;
+    maze_rec_reason=0;
+    maze_rec_side=0;
+    maze_rec_since=0;
+    maze_rec_cooldown_until=0;
+    maze_track_start_ms=0;
+    maze_prox_since=0;
+    maze_rec_window_ms=0;
+    maze_stuck_report_ms=0;
+    maze_stuck_latched=false;
+    maze_stall_time[0]=maze_stall_time[1]=0.0f;
     W4Noetic_Reset();
 #endif
     have_wp=false; arriving=missing=settling_goal=stopping_at_corner=false;
@@ -168,6 +199,134 @@ static float straight_correction(const W4Pose *pose,float heading,float lateral,
     return straight_trim;
 }
 #endif
+#ifdef W4_MAZE
+static void begin_maze_recover(const W4NavSnapshot *n,uint32_t now,int8_t side,uint8_t reason) {
+    if(maze_rec_attempts==0U || now-maze_rec_window_ms>15000U ||
+       hypotf(n->pose.x_m-maze_rec_last_x,n->pose.y_m-maze_rec_last_y)>0.25f) {
+        maze_rec_attempts=1U;
+        maze_rec_window_ms=now;
+    } else {
+        ++maze_rec_attempts;
+    }
+    maze_rec_last_x=n->pose.x_m;
+    maze_rec_last_y=n->pose.y_m;
+    maze_stall_time[0]=maze_stall_time[1]=0.0f;
+    maze_prox_since=0;
+    W4Motor_Stop();
+    if(maze_rec_attempts>3U) {
+        maze_stuck_latched=true;
+        maze_rec_state=MAZE_REC_NONE;
+        maze_loaded=false;
+        maze_stuck_report_ms=now;
+        state(W4_PLANNING,0);
+        W4Ack(n->cmd_id,"WAIT","STUCK_LIMIT");
+        return;
+    }
+    maze_rec_state=MAZE_REC_BRAKE;
+    maze_rec_since=now;
+    maze_rec_side=side;
+    maze_rec_reason=reason;
+    maze_rec_bump_x=n->pose.x_m;
+    maze_rec_bump_y=n->pose.y_m;
+    maze_rec_bump_theta=n->pose.theta_rad;
+    maze_rec_start_x=n->pose.x_m;
+    maze_rec_start_y=n->pose.y_m;
+    maze_rec_back_dist=0.0f;
+}
+static void step_maze_recover(const W4NavSnapshot *n,float vl,float vr,float dt,
+                              uint32_t now,uint32_t begin) {
+    W4MazeProximity prox;
+    bool prox_ok=W4Maze_GetProximity(&prox,now);
+    if(maze_rec_state==MAZE_REC_BRAKE) {
+        W4Motor_Stop();
+        if(now-maze_rec_since<100U) return;
+        if(!wheels_still(vl,vr) && now-maze_rec_since<220U) return;
+        maze_rec_start_x=n->pose.x_m;
+        maze_rec_start_y=n->pose.y_m;
+        maze_rec_back_dist=0.0f;
+        maze_stall_time[0]=maze_stall_time[1]=0.0f;
+        maze_rec_since=now;
+        if(prox_ok && prox.rear_m<0.16f) {
+            /* Rear wall is too close for straight backoff: gently pivot nose away. */
+            if(maze_rec_side<0) maze_rec_pivot_dir=-1.0f;
+            else if(maze_rec_side>0) maze_rec_pivot_dir=1.0f;
+            else maze_rec_pivot_dir=(prox.fr_m>prox.fl_m)?-1.0f:1.0f;
+            maze_rec_state=MAZE_REC_PIVOT;
+        } else {
+            maze_rec_state=MAZE_REC_BACKOFF;
+        }
+        return;
+    }
+    if(maze_rec_state==MAZE_REC_BACKOFF) {
+        if(prox_ok && prox.rear_m<0.16f) {
+            W4Motor_Stop();
+            maze_rec_state=MAZE_REC_SETTLE;
+            maze_rec_since=now;
+            return;
+        }
+        float v_meas=0.5f*(vl+vr);
+        if(v_meas<0.0f) maze_rec_back_dist+=(-v_meas)*dt;
+        float disp=hypotf(n->pose.x_m-maze_rec_start_x,n->pose.y_m-maze_rec_start_y);
+        if(now-maze_rec_since>=300U) {
+            if(fabsf(vl)<0.008f && fabsf(vr)<0.008f) maze_stall_time[0]+=dt;
+            else maze_stall_time[0]=0.0f;
+        }
+        if(maze_rec_back_dist>=0.10f || disp>=0.10f ||
+           now-maze_rec_since>=1800U || maze_stall_time[0]>=0.30f) {
+            W4Motor_Stop();
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_rec_state=MAZE_REC_SETTLE;
+            maze_rec_since=now;
+            return;
+        }
+        /* Backing away from a wall on the left (side=-1) requires v<0 and w>0
+           so the robot center arcs toward -y_body (right), away from the wall. */
+        float v_cmd=-0.09f;
+        float w_cmd=(maze_rec_side<0)?0.35f:(maze_rec_side>0)?-0.35f:0.0f;
+        float turn=w_cmd*w4_config.track_m*0.5f;
+        float left=v_cmd-turn, right=v_cmd+turn;
+        float peak=fmaxf(fabsf(left),fabsf(right));
+        if(peak>w4_config.max_wheel) {
+            left*=w4_config.max_wheel/peak; right*=w4_config.max_wheel/peak;
+        }
+        drive_wheels(left,right,vl,vr,dt,now,begin,false,false);
+        return;
+    }
+    if(maze_rec_state==MAZE_REC_PIVOT) {
+        if(now-maze_rec_since>=250U) {
+            if(fabsf(vl)<0.008f && fabsf(vr)<0.008f) maze_stall_time[0]+=dt;
+            else maze_stall_time[0]=0.0f;
+        }
+        if(now-maze_rec_since>=450U || maze_stall_time[0]>=0.25f) {
+            W4Motor_Stop();
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_rec_state=MAZE_REC_SETTLE;
+            maze_rec_since=now;
+            return;
+        }
+        float turn=maze_rec_pivot_dir*0.55f*w4_config.track_m*0.5f;
+        drive_wheels(-turn,turn,vl,vr,dt,now,begin,false,false);
+        return;
+    }
+    /* MAZE_REC_SETTLE: let caster and wheels come to rest, then stamp & replan. */
+    W4Motor_Stop();
+    if(now-maze_rec_since<150U) return;
+    if(!wheels_still(vl,vr) && now-maze_rec_since<300U) return;
+    char line[96];
+    int len=snprintf(line,sizeof line,"D,%lu,MAZE_RECOVER,%lu,%u,%d,%ld\n",
+        (unsigned long)now,(unsigned long)n->cmd_id,(unsigned)maze_rec_reason,
+        (int)maze_rec_side,lroundf(maze_rec_back_dist*1000.0f));
+    if(len>0 && len<(int)sizeof line) (void)W4Telemetry_SubmitLine(line,(uint16_t)len);
+    W4Pose bump_pose={now,maze_rec_bump_x,maze_rec_bump_y,maze_rec_bump_theta,1};
+    W4Maze_NotifyBump(&bump_pose,maze_rec_side);
+    maze_rec_state=MAZE_REC_NONE;
+    maze_loaded=false;
+    maze_rec_cooldown_until=now+1000U;
+    maze_stall_time[0]=maze_stall_time[1]=0.0f;
+    maze_prox_since=0;
+    state(W4_PLANNING,0);
+}
+#endif
 static void control_step(uint32_t now) {
     uint32_t begin=W4Port_Micros(),k=W4Port_Lock();
     bool stopping=w4_stop_pending;
@@ -221,14 +380,34 @@ static void control_step(uint32_t now) {
         /* Match NoeticMaze: remove unnecessary FAULT 1/2/5/9/11 terminations.
            Keep driving continuously while mapping & hot-swapping routes in background. */
         if(!sensors) { W4Motor_Stop(); return; }
+        if(maze_stuck_latched) {
+            W4Motor_Stop();
+            if(now-maze_stuck_report_ms>=1000U) {
+                maze_stuck_report_ms=now;
+                W4Ack(n.cmd_id,"WAIT","STUCK_LIMIT");
+            }
+            return;
+        }
+        if(maze_rec_state!=MAZE_REC_NONE) {
+            step_maze_recover(&n,vl,vr,dt,now,begin);
+            return;
+        }
         if(W4Maze_HasNewRoute(n.cmd_id,maze_route_seq)) {
+            bool was_loaded=maze_loaded;
             if(W4Maze_LoadRoute(n.cmd_id,&n.pose,maze_loaded,&maze_route_seq)) {
                 maze_loaded=true; missing=false; settling_goal=false;
+                if(!was_loaded) {
+                    maze_track_start_ms=now;
+                    maze_stall_time[0]=maze_stall_time[1]=0.0f;
+                    maze_prox_since=0;
+                }
                 state(W4_TRACKING,0);
             }
         }
         if(W4Maze_ImmediateBlocked()) {
             W4Motor_Stop();
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_prox_since=0;
             W4Maze_RequestReplan();
             return;
         }
@@ -244,13 +423,16 @@ static void control_step(uint32_t now) {
         if(!command.valid) {
             /* Robot drifted off path: request background replan instead of FAULT 11. */
             W4Motor_Stop();
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_prox_since=0;
             W4Maze_RequestReplan();
             return;
         }
         k=W4Port_Lock(); w4_nav.wp_index=(uint16_t)command.index; W4Port_Unlock(k);
         if(command.reached || settling_goal) {
             W4Motor_Stop();
-            stall_time[0]=stall_time[1]=0;
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_prox_since=0;
             if(!settling_goal || !wheels_still(vl,vr)) arrival_since=now;
             settling_goal=true;
             if(now-arrival_since>=200U) {
@@ -264,6 +446,56 @@ static void control_step(uint32_t now) {
         float peak=fmaxf(fabsf(left),fabsf(right));
         if(peak>w4_config.max_wheel) {
             left*=w4_config.max_wheel/peak; right*=w4_config.max_wheel/peak;
+        }
+        /* Bump / tire-snag guard after startup grace period and recovery cooldown. */
+        if(now-maze_track_start_ms>=300U && (int32_t)(now-maze_rec_cooldown_until)>=0) {
+            W4MazeProximity prox;
+            bool prox_ok=W4Maze_GetProximity(&prox,now);
+            /* Channel 1: dual-encoder wheel stall detection (0.35 s). */
+            float req[2]={left,right}, meas[2]={vl,vr};
+            for(unsigned j=0;j<2;++j) {
+                if(fabsf(req[j])>=0.04f && fabsf(meas[j])<0.008f) maze_stall_time[j]+=dt;
+                else maze_stall_time[j]=0.0f;
+            }
+            if(maze_stall_time[0]>=0.35f || maze_stall_time[1]>=0.35f) {
+                int8_t side=0;
+                if(maze_stall_time[0]>=0.35f && maze_stall_time[1]<0.20f) side=-1;
+                else if(maze_stall_time[1]>=0.35f && maze_stall_time[0]<0.20f) side=1;
+                else if(prox_ok) {
+                    if(prox.fl_m+0.03f<prox.fr_m) side=-1;
+                    else if(prox.fr_m+0.03f<prox.fl_m) side=1;
+                }
+                begin_maze_recover(&n,now,side,1U);
+                return;
+            }
+            /* Channel 2: zero-lag raw LiDAR proximity guard around front/tire flanks. */
+            if(prox_ok && command.v>0.03f) {
+                int8_t prox_side=0;
+                uint8_t prox_reason=0;
+                if(prox.front_m<0.14f) {
+                    prox_reason=2U;
+                    if(prox.fl_m+0.03f<prox.fr_m) prox_side=-1;
+                    else if(prox.fr_m+0.03f<prox.fl_m) prox_side=1;
+                } else if(prox.fl_m<0.13f && command.w>=-0.05f) {
+                    prox_reason=3U; prox_side=-1;
+                } else if(prox.fr_m<0.13f && command.w<=0.05f) {
+                    prox_reason=3U; prox_side=1;
+                }
+                if(prox_reason) {
+                    if(!maze_prox_since) maze_prox_since=now;
+                    if(now-maze_prox_since>=100U) {
+                        begin_maze_recover(&n,now,prox_side,prox_reason);
+                        return;
+                    }
+                } else {
+                    maze_prox_since=0;
+                }
+            } else {
+                maze_prox_since=0;
+            }
+        } else {
+            maze_stall_time[0]=maze_stall_time[1]=0.0f;
+            maze_prox_since=0;
         }
         drive_wheels(left,right,vl,vr,dt,now,begin,command.v>0,false);
         return;
