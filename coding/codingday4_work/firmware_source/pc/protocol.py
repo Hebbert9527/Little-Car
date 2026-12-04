@@ -10,6 +10,15 @@ import re
 
 U32_MAX = (1 << 32) - 1
 I32_MIN, I32_MAX = -(1 << 31), (1 << 31) - 1
+MAZE_CELL_M = 0.7
+MAZE_GRID_CELLS = 5
+MAZE_HEADINGS = ('N', 'E', 'S', 'W')
+_HEADING_ALIASES = {
+    'N': 'N', '90': 'N',
+    'E': 'E', '0': 'E',
+    'S': 'S', '-90': 'S', '270': 'S',
+    'W': 'W', '180': 'W', '-180': 'W',
+}
 _UINT = re.compile(rb"[0-9]{1,10}\Z")
 _INT = re.compile(rb"-?[0-9]{1,10}\Z")
 _DIFF_TOK = re.compile(rb"([0-9]{1,3}):([0-9]{1,3})(?:\+([0-9]{1,3}))?([#.?])\Z")
@@ -70,12 +79,32 @@ class Diagnostic:
     fields: tuple[str, ...]
 
 
+def cell_to_metres(gx: int, gy: int) -> tuple[float, float]:
+    """Convert standard 5x5 maze cell (0..4, 0..4) to cell-centre metres."""
+    if not (isinstance(gx, int) and isinstance(gy, int) and
+            not isinstance(gx, bool) and not isinstance(gy, bool) and
+            0 <= gx < MAZE_GRID_CELLS and 0 <= gy < MAZE_GRID_CELLS):
+        raise ValueError('Maze cell coordinates must be integers 0..4')
+    return round((gx + 0.5) * MAZE_CELL_M, 6), round((gy + 0.5) * MAZE_CELL_M, 6)
+
+
+def parse_cell(text: str) -> tuple[int, int]:
+    """Parse 'gx,gy' standard 5x5 maze coordinates (integers 0..4)."""
+    normalized = text.replace('，', ',')
+    parts = [p.strip() for p in normalized.strip().split(',')]
+    if len(parts) != 2 or not all(p.isdigit() and len(p) == 1 for p in parts):
+        raise ValueError('Use integer maze cell gx,gy (0..4)')
+    gx, gy = int(parts[0]), int(parts[1])
+    cell_to_metres(gx, gy)
+    return gx, gy
+
+
 def command(text: str) -> bytes:
-    """Encode the firmware command grammar; coordinates are metres."""
+    """Encode the firmware command grammar; coordinates are metres (START uses 0..4 cells)."""
     import math
     if '\n' in text or '\r' in text:
         raise ValueError('one command at a time')
-    parts = text.strip().upper().split(',')
+    parts = [p.strip() for p in text.replace('，', ',').strip().upper().split(',')]
     if len(parts)==2 and parts[0]=='SPEED':
         speed=float(parts[1])
         if not 0.08<=speed<=0.40:
@@ -89,11 +118,21 @@ def command(text: str) -> bytes:
         left, right = map(float, parts[1:])
         if all(0.0001 <= duty <= 0.4 for duty in (left, right)):
             return f'CAL,{left:.4f},{right:.4f}\n'.encode('ascii')
-    if len(parts) == 3 and parts[0] in ('GOTO','MAZE'):
+    if parts[0] == 'START' and len(parts) in (3, 4):
+        if not (parts[1].isdigit() and len(parts[1]) == 1 and
+                parts[2].isdigit() and len(parts[2]) == 1):
+            raise ValueError('START cell coordinates must be integers 0..4')
+        gx, gy = int(parts[1]), int(parts[2])
+        cell_to_metres(gx, gy)
+        heading = _HEADING_ALIASES.get(parts[3], None) if len(parts) == 4 else 'N'
+        if heading is None:
+            raise ValueError('START heading must be N, E, S, W (or 90, 0, -90, 180)')
+        return f'START,{gx},{gy},{heading}\n'.encode('ascii')
+    if len(parts) == 3 and parts[0] in ('GOTO', 'MAZE', 'ROUND'):
         x, y = float(parts[1]), float(parts[2])
         if math.isfinite(x) and math.isfinite(y) and abs(x) <= 5 and abs(y) <= 5:
             return f'{parts[0]},{x:.6f},{y:.6f}\n'.encode('ascii')
-    raise ValueError('use MAZE,x,y, RETURN, GOTO,x,y (metres, X/Y each +/-5), STOP or RESET')
+    raise ValueError('use START,gx,gy[,N|E|S|W], MAZE,x,y, ROUND,x,y, RETURN, GOTO,x,y, STOP or RESET')
 
 
 def parse_line(line: bytes) -> Point | Imu | Navigation | Ack | Diagnostic:

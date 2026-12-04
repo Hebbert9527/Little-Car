@@ -11,6 +11,10 @@ typedef struct {
     uint8_t* grid;
     float res;
     int grid_size;
+    /* Optional planner-only implicit outer bounds in planner coordinates
+       (world + planner_origin). Never written into grid[] or sent to PC. */
+    bool has_bounds;
+    float min_x, max_x, min_y, max_y;
 } ServerMap;
 
 extern ServerMap g_map;

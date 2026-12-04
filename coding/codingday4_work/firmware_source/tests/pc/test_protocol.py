@@ -101,5 +101,23 @@ class RoundedImuTests(unittest.TestCase):
                     b'U,3,0,0,50,106,35,106:10x'):
             with self.assertRaises(ValueError): p.parse_line(bad)
 
+    def test_maze_cell_conversion_start_and_round_commands(self):
+        self.assertEqual(p.cell_to_metres(0,0),(0.35,0.35))
+        self.assertEqual(p.cell_to_metres(0,1),(0.35,1.05))
+        self.assertEqual(p.cell_to_metres(2,3),(1.75,2.45))
+        self.assertEqual(p.cell_to_metres(4,4),(3.15,3.15))
+        self.assertEqual(p.parse_cell(' 2 , 3 '),(2,3))
+        self.assertEqual(p.parse_cell('0，1'),(0,1))
+        self.assertEqual(p.command('START，0，1，N'),b'START,0,1,N\n')
+        for bad_cell in ('-1,0','5,0','0,5','1.5,2','0,1,2','a,b'):
+            with self.assertRaises(ValueError): p.parse_cell(bad_cell)
+        self.assertEqual(p.command('START,0,1'),b'START,0,1,N\n')
+        self.assertEqual(p.command('start,4,0,e'),b'START,4,0,E\n')
+        self.assertEqual(p.command('START,2,3,-90'),b'START,2,3,S\n')
+        self.assertEqual(p.command('START,4,4,180'),b'START,4,4,W\n')
+        self.assertEqual(p.command('ROUND,1.75,2.45'),b'ROUND,1.750000,2.450000\n')
+        for bad_cmd in ('START,5,0,N','START,0,1,NE','START,0.5,1,N','ROUND,5.1,0'):
+            with self.assertRaises(ValueError): p.command(bad_cmd)
+
 if __name__ == '__main__': unittest.main()
 

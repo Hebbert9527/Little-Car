@@ -11,19 +11,16 @@ static W4Waypoint wp;
 static bool have_wp,have_time;
 static W4Pose reset_pose;
 static float reset_offset;
+static bool reset_maze_bounds;
 static uint32_t last_ms,missing_since,arrival_since,command_since;
 static bool arriving,missing,settling_goal,waypoint_corner,incoming_leg,stopping_at_corner;
 typedef enum { ALIGNED, ALIGN_TURN, ALIGN_SETTLE } HeadingAlignment;
 static HeadingAlignment alignment;
-#ifdef W4_DUAL_ENCODER
 static bool after_corner;
-#endif
 static uint32_t alignment_since,alignment_stop_since,corner_stop_since;
 static const float alignment_tolerance_rad=3.0f*W4_PI/180.0f;
 static float straight_heading=W4_PI/2;
-#ifndef W4_DISABLE_STRAIGHT_CORRECTION
 static float straight_start_x,straight_start_y,straight_trim;
-#endif
 static uint32_t controller_id;
 static float segment_x,segment_y,final_heading,forward_speed;
 static W4Pid heading_pid;
@@ -50,7 +47,6 @@ static int8_t maze_rec_side;
 static bool maze_stuck_latched;
 #endif
 static float stall_time[2],distance_travelled;
-#ifdef W4_REAR_FORWARD
 W4StraightCalibration w4_straight_cal={false,{0.3099f,0.3559f}};
 volatile float w4_cruise_request;
 static float cruise_limit;
@@ -67,17 +63,24 @@ bool W4Control_CalibrationReady(uint32_t now) {
     return quiet_samples>=20 && now-quiet_stamp<=30 && !w4_stop_pending &&
         !w4_reset_pending && w4_nav.state!=W4_TRACKING && w4_nav.state!=W4_PLANNING;
 }
-#endif
-bool W4Nav_ResetPose(float x,float y,float theta) {
-    if(!isfinite(x)||!isfinite(y)||!isfinite(theta)||fabsf(x)>2||fabsf(y)>2) return false;
+bool W4Nav_ResetPoseEx(float x,float y,float theta,bool maze_bounds) {
+    if(!isfinite(x)||!isfinite(y)||!isfinite(theta)||fabsf(x)>5.0f||fabsf(y)>5.0f) return false;
     W4ImuSample imu;
     if(!W4Imu_GetSnapshot(&imu)||!imu.valid||!imu.calibrated||
-       W4Port_Millis()-imu.stamp_ms>50||!isfinite(imu.heading_rad)) return false;
+       W4Port_Millis()-imu.stamp_ms>200U||!isfinite(imu.heading_rad)) return false;
     float offset=W4Wrap(theta-imu.heading_rad*w4_config.imu_sign);
     uint32_t k=W4Port_Lock();
     bool ok=!w4_stop_pending&&!w4_reset_pending&&w4_nav.state!=W4_PLANNING&&w4_nav.state!=W4_TRACKING;
-    if(ok) { reset_pose=(W4Pose){0,x,y,W4Wrap(theta),1}; reset_offset=offset; w4_reset_pending=true; }
+    if(ok) {
+        reset_pose=(W4Pose){0,x,y,W4Wrap(theta),1};
+        reset_offset=offset;
+        reset_maze_bounds=maze_bounds;
+        w4_reset_pending=true;
+    }
     W4Port_Unlock(k); return ok;
+}
+bool W4Nav_ResetPose(float x,float y,float theta) {
+    return W4Nav_ResetPoseEx(x,y,theta,false);
 }
 static void state(W4State s,uint32_t fault) {
     uint32_t k=W4Port_Lock(); w4_nav.state=s; w4_nav.fault=fault; W4Port_Unlock(k);
@@ -102,15 +105,9 @@ static void stop_control(void) {
 #endif
     have_wp=false; arriving=missing=settling_goal=stopping_at_corner=false;
     alignment=ALIGNED; forward_speed=0.0f;
-#ifdef W4_DUAL_ENCODER
     after_corner=false;
-#endif
-#ifdef W4_REAR_FORWARD
     cruise_limit=0.0f;
-#endif
-#ifndef W4_DISABLE_STRAIGHT_CORRECTION
     straight_trim=0.0f;
-#endif
     W4Pid_Reset(&heading_pid); stall_time[0]=stall_time[1]=0; W4Motor_Stop();
 }
 static void fault(uint32_t code) {
@@ -126,9 +123,6 @@ static void drive_wheels(float l,float r,float vl,float vr,float dt,uint32_t now
     float req[2]={l,r},meas[2]={vl,vr};
     if(allow_stall_fault) {
         for(unsigned j=0;j<2;++j) {
-#ifdef W4_SINGLE_ENCODER
-            if(j==0) continue; /* Left speed is inferred, never independent stall evidence. */
-#endif
             stall_time[j]=(fabsf(req[j])>0.03f&&fabsf(meas[j])<0.003f)?stall_time[j]+dt:0;
             if(stall_time[j]>1.0f) { fault(5); return; }
         }
@@ -158,11 +152,9 @@ static bool align_heading(float error,float vl,float vr,float dt,uint32_t now,ui
     if(alignment==ALIGN_TURN) {
         if(fabsf(error)>alignment_tolerance_rad) {
             float limit=w4_config.max_w*w4_config.track_m*0.5f;
-#ifdef W4_REAR_FORWARD
             /* Faster coarse corner pivot; taper with the remaining angle.
                Initial alignment still uses the lower angular limit. */
             if(after_corner) limit=fminf(w4_config.max_wheel,1.55f*limit);
-#endif
             float speed=copysignf(fminf(limit,fmaxf(0.035f,0.22f*fabsf(error))),error);
             drive_wheels(-speed,speed,vl,vr,dt,now,begin,false,true);
             return false;
@@ -182,7 +174,6 @@ static bool align_heading(float error,float vl,float vr,float dt,uint32_t now,ui
     alignment=ALIGNED;
     return true;
 }
-#ifndef W4_DISABLE_STRAIGHT_CORRECTION
 static float straight_correction(const W4Pose *pose,float heading,float lateral,float speed,float dt) {
     /* Aim gently back toward the starting line, with a 5 mm deadband. */
     float lateral_error=copysignf(fmaxf(0.0f,fabsf(lateral)-0.005f),lateral);
@@ -198,7 +189,6 @@ static float straight_correction(const W4Pose *pose,float heading,float lateral,
     straight_trim+=fmaxf(-step,fminf(step,wanted-straight_trim));
     return straight_trim;
 }
-#endif
 #ifdef W4_MAZE
 static void begin_maze_recover(const W4NavSnapshot *n,uint32_t now,int8_t side,uint8_t reason) {
     if(maze_rec_attempts==0U || now-maze_rec_window_ms>15000U ||
@@ -337,7 +327,7 @@ static void control_step(uint32_t now) {
     bool resetting=w4_reset_pending&&!stopping;
     if(resetting) {
 #ifdef W4_MAZE
-        W4Maze_Reset();
+        W4Maze_Reset(reset_pose.x_m,reset_pose.y_m,reset_maze_bounds);
 #endif
         w4_nav.pose=reset_pose; w4_nav.pose.stamp_ms=now;
         w4_config.imu_offset_rad=reset_offset;
@@ -360,7 +350,6 @@ static void control_step(uint32_t now) {
     w4_stats.pose_us=W4Port_Micros()-begin;
     W4NavSnapshot n; W4Nav_GetSnapshot(&n);
     bool active=n.state==W4_PLANNING||n.state==W4_TRACKING;
-#ifdef W4_REAR_FORWARD
     k=W4Port_Lock();
     if(!active && sensors && e.left_delta==0 && e.right_delta==0) {
         if(now-quiet_stamp>30) quiet_samples=0;
@@ -368,7 +357,6 @@ static void control_step(uint32_t now) {
         quiet_stamp=now;
     } else quiet_samples=0;
     W4Port_Unlock(k);
-#endif
     if(!active) { stop_control(); return; }
     if(controller_id!=n.cmd_id) {
         stop_control(); controller_id=n.cmd_id; command_since=now;
@@ -392,7 +380,7 @@ static void control_step(uint32_t now) {
             step_maze_recover(&n,vl,vr,dt,now,begin);
             return;
         }
-        if(W4Maze_HasNewRoute(n.cmd_id,maze_route_seq)) {
+        if(!settling_goal && W4Maze_HasNewRoute(n.cmd_id,maze_route_seq)) {
             bool was_loaded=maze_loaded;
             if(W4Maze_LoadRoute(n.cmd_id,&n.pose,maze_loaded,&maze_route_seq)) {
                 maze_loaded=true; missing=false; settling_goal=false;
@@ -416,9 +404,7 @@ static void control_step(uint32_t now) {
             return;
         }
         float speed_limit=fminf(w4_config.max_v,0.18f);
-#ifdef W4_REAR_FORWARD
         speed_limit=fminf(cruise(speed_limit,dt),w4_config.max_v);
-#endif
         W4NoeticCommand command=W4Maze_Track(&n.pose,speed_limit,dt);
         if(!command.valid) {
             /* Robot drifted off path: request background replan instead of FAULT 11. */
@@ -435,9 +421,32 @@ static void control_step(uint32_t now) {
             maze_prox_since=0;
             if(!settling_goal || !wheels_still(vl,vr)) arrival_since=now;
             settling_goal=true;
-            if(now-arrival_since>=200U) {
-                if(command.reached) { stop_control(); state(W4_ARRIVED,0); }
-                else settling_goal=false;
+            bool auto_ret=W4Maze_AutoReturnPending();
+            uint32_t settle_ms=auto_ret?400U:200U;
+            if(now-arrival_since>=settle_ms) {
+                if(command.reached) {
+                    if(auto_ret) {
+                        float hx=0.0f, hy=0.0f;
+                        W4Maze_GetHome(&hx,&hy);
+                        char eline[96];
+                        int elen=snprintf(eline,sizeof eline,"D,%lu,EXIT_REACHED,%lu,%ld,%ld\n",
+                            (unsigned long)now,(unsigned long)n.cmd_id,
+                            lroundf(n.pose.x_m*1000.0f),lroundf(n.pose.y_m*1000.0f));
+                        if(elen>0 && elen<(int)sizeof eline)
+                            (void)W4Telemetry_SubmitLine(eline,(uint16_t)elen);
+                        W4Maze_TriggerAutoReturn(n.cmd_id);
+                        k=W4Port_Lock();
+                        if(w4_nav.cmd_id==n.cmd_id && !w4_stop_pending) {
+                            w4_nav.target_x=hx; w4_nav.target_y=hy;
+                            w4_nav.state=W4_PLANNING; w4_nav.wp_index=0;
+                        }
+                        W4Port_Unlock(k);
+                        stop_control();
+                        W4Ack(n.cmd_id,"OK","AUTO_RETURN_STARTED");
+                    } else {
+                        stop_control(); state(W4_ARRIVED,0);
+                    }
+                } else settling_goal=false;
             }
             return;
         }
@@ -562,10 +571,8 @@ static void control_step(uint32_t now) {
     }
     if(wp.index==W4_DISTANCE_WAYPOINT) {
         if(starting_distance) {
-#ifndef W4_DISABLE_STRAIGHT_CORRECTION
             straight_start_x=n.pose.x_m;
             straight_start_y=n.pose.y_m;
-#endif
             /* Project the displayed target after any initial pivot. */
             float target_x=n.pose.x_m+wp.y_m*cosf(straight_heading);
             float target_y=n.pose.y_m+wp.y_m*sinf(straight_heading);
@@ -580,16 +587,11 @@ static void control_step(uint32_t now) {
             return;
         }
         float speed=w4_config.max_v;
-#ifdef W4_REAR_FORWARD
         if(w4_straight_cal.enabled) speed=0.18f;
         speed=cruise(speed,dt);
-#endif
-        float trim=0.0f;
-#ifndef W4_DISABLE_STRAIGHT_CORRECTION
         float lateral=(n.pose.y_m-straight_start_y)*cosf(straight_heading)
                      -(n.pose.x_m-straight_start_x)*sinf(straight_heading);
-        trim=straight_correction(&n.pose,straight_heading,lateral,speed,dt);
-#endif
+        float trim=straight_correction(&n.pose,straight_heading,lateral,speed,dt);
         drive_wheels(speed-trim,speed+trim,vl,vr,dt,now,begin,true,true);
         return;
     }
@@ -612,9 +614,7 @@ static void control_step(uint32_t now) {
             stopping_at_corner=true;
             if(now-corner_stop_since<100U) return;
             stopping_at_corner=false;
-#ifdef W4_DUAL_ENCODER
             after_corner=true;
-#endif
             segment_x=wp.x_m; segment_y=wp.y_m; have_wp=false;
             return;
         }
@@ -622,18 +622,14 @@ static void control_step(uint32_t now) {
     /* Increase lookahead during faster travel to avoid hunting across the line. */
     float lookahead=0.20f+0.90f*forward_speed;
     float speed_limit=w4_config.max_v;
-#ifdef W4_DUAL_ENCODER
     if(after_corner) {
         /* Leave room for unequal loaded wheels to steer after the pivot.
            Keep the line correction gradual even as the car starts or slows. */
         speed_limit=fminf(speed_limit,0.18f);
         lookahead=fmaxf(lookahead,0.36f);
     }
-#endif
     bool recover_point=wp.last&&to_waypoint<0.02f&&d>=tol;
-#ifdef W4_REAR_FORWARD
     speed_limit=cruise(speed_limit,dt);
-#endif
     if(!recover_point) desired=W4Wrap(final_heading-atan2f(cross_track,lookahead));
     if(!wp.last&&!corner&&(d<tol||to_waypoint<=tol)) {
         /* Keep the speed loop through collinear samples. The next cycle
@@ -687,7 +683,6 @@ static void control_step(uint32_t now) {
         0.0f:approach*forward_factor;
     v=fminf(v,fmaxf(0.075f,forward_speed+0.45f*dt));
     forward_speed=v;
-#if defined(W4_REAR_FORWARD) && !defined(W4_DISABLE_STRAIGHT_CORRECTION)
     /* Keep the planned second-leg axis as reference even if the caster
        displaces the chassis during the pivot. Preserve terminal recovery. */
     if(after_corner && v>0.0f && !recover_point) {
@@ -695,7 +690,6 @@ static void control_step(uint32_t now) {
         drive_wheels(v-trim,v+trim,vl,vr,dt,now,begin,true,true);
         return;
     }
-#endif
     if(heading_pid.have_previous)
         heading_pid.previous=error-W4Wrap(error-heading_pid.previous);
     float heading_kp=v>0.0f?0.65f*w4_config.heading_kp:w4_config.heading_kp;

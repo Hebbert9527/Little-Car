@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include "cmsis_os2.h"
 typedef struct { uint32_t seq, stamp_ms; uint16_t offset, length; uint8_t half; } W4LidarBlock;
-typedef enum { W4_CMD_GOTO=1, W4_CMD_STOP=2, W4_CMD_MAZE=3, W4_CMD_RETURN=4 } W4CmdType;
+typedef enum { W4_CMD_GOTO=1, W4_CMD_STOP=2, W4_CMD_MAZE=3, W4_CMD_RETURN=4, W4_CMD_ROUND=5 } W4CmdType;
 typedef struct { uint32_t cmd_id; W4CmdType type; float x_m,y_m; } W4Command;
 typedef struct { uint32_t cmd_id; uint16_t index; uint8_t last; float x_m,y_m; } W4Waypoint;
 typedef struct { uint32_t stamp_ms; float x_m,y_m,theta_rad; uint8_t valid; } W4Pose;

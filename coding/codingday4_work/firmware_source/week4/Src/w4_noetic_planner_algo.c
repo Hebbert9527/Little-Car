@@ -96,6 +96,10 @@ static inline int radius_to_grid_sq(float radius, float inv_res, int *out_cell_r
 bool check_collision(ServerMap* map, Point2D pos, float radius, bool is_return) {
     if(!map || !map->grid || !isfinite(pos.x) || !isfinite(pos.y) ||
        !isfinite(radius) || radius<0 || map->res<=0) return true;
+    if(map->has_bounds &&
+       (pos.x-radius<map->min_x-1e-5f || pos.x+radius>map->max_x+1e-5f ||
+        pos.y-radius<map->min_y-1e-5f || pos.y+radius>map->max_y+1e-5f))
+        return true;
     float inv_res=1.0f/map->res, rsq=radius*radius;
     int cx=(int)floorf(pos.x*inv_res),cy=(int)floorf(pos.y*inv_res);
     if(cx<0 || cy<0 || cx>=map->grid_size || cy>=map->grid_size) return true;
@@ -116,6 +120,13 @@ bool check_collision(ServerMap* map, Point2D pos, float radius, bool is_return) 
    (used for diagonal corner-cutting prevention instead of full L3 scan). */
 static inline bool is_hard_blocked(ServerMap *map,int cx,int cy,bool is_return,int r_phys2,int r_phys_g) {
     int gs=map->grid_size;
+    if(map->has_bounds) {
+        float px=(cx+0.5f)*map->res, py=(cy+0.5f)*map->res;
+        float clearance=PATH_CLEARANCE_RADIUS-1e-5f;
+        if(px-clearance<map->min_x || px+clearance>map->max_x ||
+           py-clearance<map->min_y || py+clearance>map->max_y)
+            return true;
+    }
     if(cx<r_phys_g || cx>=gs-r_phys_g || cy<r_phys_g || cy>=gs-r_phys_g) {
         for(int i=-r_phys_g;i<=r_phys_g;++i) {
             for(int j=-r_phys_g;j<=r_phys_g;++j) {
@@ -178,6 +189,17 @@ static inline uint16_t evaluate_node_cost(ServerMap* map, int cx, int cy, bool i
     int by0 = y_min >> BLOCK_SHIFT, by1 = y_max >> BLOCK_SHIFT;
     uint16_t max_penalty = 0;
 
+    /* Implicit maze outer bounds (never stored in grid[] or displayed on PC). */
+    if (map->has_bounds) {
+        float px = (cx + 0.5f) * map->res, py = (cy + 0.5f) * map->res;
+        float d_edge = fminf(fminf(px - map->min_x, map->max_x - px),
+                             fminf(py - map->min_y, map->max_y - py));
+        if (d_edge <= PATH_CLEARANCE_RADIUS - 1e-5f) return COLLISION_COST;
+        else if (d_edge <= INFLATE_L1_RAD) max_penalty = INFLATE_L1_PENALTY_INT;
+        else if (d_edge <= INFLATE_L2_RAD) max_penalty = INFLATE_L2_PENALTY_INT;
+        else if (d_edge <= INFLATE_L3_RAD) max_penalty = INFLATE_L3_PENALTY_INT;
+    }
+
     for (int bx = bx0; bx <= bx1; ++bx) {
         for (int by = by0; by <= by1; ++by) {
             if (!block_has_obstacle(bx, by)) continue;
@@ -222,6 +244,11 @@ static int search_window(ServerMap* map, Point2D start, Point2D goal, Point2D* p
 
     if (start_grid_x < 0 || start_grid_x >= map->grid_size || start_grid_y < 0 || start_grid_y >= map->grid_size ||
         goal_grid_x < 0 || goal_grid_x >= map->grid_size || goal_grid_y < 0 || goal_grid_y >= map->grid_size) {
+        return failed("MAP_BOUNDS");
+    }
+    if (map->has_bounds &&
+        (start.x < map->min_x || start.x > map->max_x || start.y < map->min_y || start.y > map->max_y ||
+         goal.x < map->min_x || goal.x > map->max_x || goal.y < map->min_y || goal.y > map->max_y)) {
         return failed("MAP_BOUNDS");
     }
 
@@ -274,6 +301,16 @@ static int search_window(ServerMap* map, Point2D start, Point2D goal, Point2D* p
     int max_x=(start_grid_x>goal_grid_x?start_grid_x:goal_grid_x)+pad;
     int min_y=(start_grid_y<goal_grid_y?start_grid_y:goal_grid_y)-pad;
     int max_y=(start_grid_y>goal_grid_y?start_grid_y:goal_grid_y)+pad;
+    if(map->has_bounds) {
+        int bmin_x=(int)floorf(map->min_x*inv_res);
+        int bmax_x=(int)ceilf(map->max_x*inv_res)-1;
+        int bmin_y=(int)floorf(map->min_y*inv_res);
+        int bmax_y=(int)ceilf(map->max_y*inv_res)-1;
+        if(min_x<bmin_x) min_x=bmin_x;
+        if(max_x>bmax_x) max_x=bmax_x;
+        if(min_y<bmin_y) min_y=bmin_y;
+        if(max_y>bmax_y) max_y=bmax_y;
+    }
     int search_start_x = goal_grid_x;
     int search_start_y = goal_grid_y;
     int search_target_x = start_grid_x;
@@ -350,7 +387,11 @@ static int search_window(ServerMap* map, Point2D start, Point2D goal, Point2D* p
                 /* Allow escaping out of a grazed start cell into open corridor. */
                 int d_start_x = abs(nx - search_target_x);
                 int d_start_y = abs(ny - search_target_y);
-                bool near_start = start_in_clearance && d_start_x <= r_phys_g && d_start_y <= r_phys_g &&
+                bool inside_bounds = !map->has_bounds ||
+                    (((nx + 0.5f) * grid_res >= map->min_x) && ((nx + 0.5f) * grid_res <= map->max_x) &&
+                     ((ny + 0.5f) * grid_res >= map->min_y) && ((ny + 0.5f) * grid_res <= map->max_y));
+                bool near_start = start_in_clearance && inside_bounds &&
+                                  d_start_x <= r_phys_g && d_start_y <= r_phys_g &&
                                   get_grid_val(map, nx, ny) != 1;
                 if (!near_start) continue;
                 penalty = INFLATE_L1_PENALTY_INT;

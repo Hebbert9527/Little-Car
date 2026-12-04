@@ -212,14 +212,6 @@ static void tx_publish_periodic(uint32_t now)
     }
     uint16_t nn = W4Nav_FormatTelemetry(line, sizeof line, now);
     if (nn) (void)W4Telemetry_SubmitLine(line, nn);
-#if defined(W4_DUAL_ENCODER) && defined(W4_WHEEL_DIAGNOSTICS)
-    static uint32_t last_wheels_ms;
-    if (now-last_wheels_ms>=100U) {
-        last_wheels_ms=now;
-        uint16_t wheel_length=W4Motor_FormatDiagnostics(line,sizeof line);
-        if (wheel_length) (void)W4Telemetry_SubmitLine(line,wheel_length);
-    }
-#endif
     W4Runtime_End(W4_TASK_TX,50);
 }
 

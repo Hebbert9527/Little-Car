@@ -7,7 +7,7 @@
 PlannerMemoryPool g_mem_pool;
 static uint8_t cells[MAX_MAP_BYTES];
 static Point2D path[MAX_PATH_LEN],smoothed[MAX_PATH_LEN];
-static ServerMap map={cells,0.1f,107};
+static ServerMap map={.grid=cells,.res=0.1f,.grid_size=107};
 static void clear_map(void) {
     memset(cells,0,sizeof cells);
     for(int x=0;x<map.grid_size;++x) for(int y=0;y<map.grid_size;++y)

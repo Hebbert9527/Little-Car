@@ -11,7 +11,26 @@ import queue
 import threading
 import time
 import sys
-from protocol import Point, Imu, Navigation, Ack, Diagnostic, StreamDecoder, SequenceTracker, radar_world_axes, command
+from protocol import (Point, Imu, Navigation, Ack, Diagnostic, StreamDecoder,
+                      SequenceTracker, radar_world_axes, command,
+                      MAZE_HEADINGS, cell_to_metres, parse_cell)
+
+
+def build_start_command(cell_text: str, heading: str = 'N') -> tuple[str, tuple[float, float]]:
+    """Build START,gx,gy,DIR command and return (cmd_text, (x_m, y_m))."""
+    gx, gy = parse_cell(cell_text)
+    direction = heading.strip().upper()
+    if direction not in MAZE_HEADINGS:
+        raise ValueError('Heading must be N, E, S, or W')
+    return f'START,{gx},{gy},{direction}', cell_to_metres(gx, gy)
+
+
+def build_exit_command(cell_text: str, auto_return: bool) -> tuple[str, tuple[float, float]]:
+    """Build ROUND,x,y (auto_return=True) or MAZE,x,y (auto_return=False) from 0..4 cell."""
+    gx, gy = parse_cell(cell_text)
+    x_m, y_m = cell_to_metres(gx, gy)
+    verb = 'ROUND' if auto_return else 'MAZE'
+    return f'{verb},{x_m:.2f},{y_m:.2f}', (x_m, y_m)
 
 class MapHistory:
     """Keep confirmed walls for an epoch; supports both full 'M' rows and fast
@@ -178,7 +197,7 @@ def set_map_view(axes, half):
     axes[1].set_xlabel(f'World X / m (relative to C1) | view {2*half:g} x {2*half:g} m')
 
 
-def map_display_status(nav, imu_fresh, map_time, now, ack=None, connected=True):
+def map_display_status(nav, imu_fresh, map_time, now, ack=None, connected=True, imu_calibrating=False):
     """A frozen map is historical evidence, never permission to navigate."""
     if not connected:
         return False, 'BLE connecting / disconnected | saved walls retained'
@@ -198,9 +217,11 @@ def map_display_status(nav, imu_fresh, map_time, now, ack=None, connected=True):
     if nav is not None and nav.state=='PLANNING' and ack is not None and ack.cmd_id==nav.cmd_id and ack.status=='WAIT':
         return False, 'Replanning: '+PLANNER_REASONS.get(ack.reason,ack.reason)
     if not imu_fresh:
+        if imu_calibrating:
+            return False, 'IMU calibrating (keep robot still ~3s) | saved walls retained'
         return False, 'IMU unavailable | saved walls retained'
     if age is None:
-        return False, 'No mapped scan yet | valid pose / IMU needed'
+        return False, 'No mapped scan yet | waiting for LiDAR scan'
     if not fresh:
         return False, f'Scan age {age:.1f}s | saved walls retained'
     return True, 'Persistent walls / path / target (metres)'
@@ -237,9 +258,9 @@ class RunHistory:
             else:
                 self.outbound_points.append(pt)
         elif isinstance(frame,Ack):
-            if frame.status=='OK' and frame.reason=='RESET_PENDING':
+            if frame.status=='OK' and frame.reason in ('RESET_PENDING','START_PENDING'):
                 self.clear()
-            elif frame.status=='OK' and frame.reason in ('RETURN_ACCEPTED','RETURN_RESUMED'):
+            elif frame.status=='OK' and frame.reason in ('RETURN_ACCEPTED','RETURN_RESUMED','AUTO_RETURN_STARTED'):
                 self.returning=True
                 self.return_cmd_id=frame.cmd_id
             elif frame.status=='OK' and frame.reason in ('MAZE_ACCEPTED','MAZE_RESUMED','PATH_ACCEPTED'):
@@ -354,15 +375,29 @@ def serial_source(receiver,stop,args):
 
 def ble_source(receiver,stop,args):
     import asyncio
-    from bleak import BleakClient
+    import bleak
+    BleakClient=bleak.BleakClient
+    BleakScanner=getattr(bleak,'BleakScanner',None)
     async def run():
         attempt=0
         while not stop.is_set():
             attempt+=1
             print(f'BLE attempt {attempt}: connecting to {args.ble}',file=sys.stderr,flush=True)
             try:
-                async with BleakClient(args.ble,timeout=10) as client:
+                target=args.ble
+                if BleakScanner is not None:
+                    receiver.set_status(False,'BLE scanning',reset=True)
+                    found=await BleakScanner.find_device_by_address(args.ble,timeout=4.0)
+                    if found is None:
+                        msg=f'BLE {args.ble} not advertising (retrying)'
+                        receiver.set_status(False,msg,reset=True)
+                        print(f'BLE attempt {attempt}: {msg}',file=sys.stderr,flush=True)
+                        if not stop.is_set(): await asyncio.sleep(0.8)
+                        continue
+                    target=found
+                async with BleakClient(target,timeout=6.0) as client:
                     receiver.set_status(False,'BLE subscribing',reset=True)
+                    await asyncio.sleep(0.15)
                     await client.start_notify(args.ble_char,lambda _,data:receiver.feed(bytes(data)))
                     receiver.set_status(True,f'BLE {args.ble}')
                     print(f'BLE attempt {attempt}: subscribed',file=sys.stderr,flush=True)
@@ -379,7 +414,7 @@ def ble_source(receiver,stop,args):
                 print(message,file=sys.stderr,flush=True)
             else:
                 receiver.set_status(False,'BLE stopped' if stop.is_set() else 'BLE disconnected',reset=True)
-            if not stop.is_set(): await asyncio.sleep(2)
+            if not stop.is_set(): await asyncio.sleep(0.8)
     asyncio.run(run())
 
 def run_gui(receiver,stop,args):
@@ -388,8 +423,8 @@ def run_gui(receiver,stop,args):
     from matplotlib.animation import FuncAnimation
     from matplotlib.patches import Patch
     from matplotlib.widgets import TextBox, Button, Slider
-    fig,(nav,radar)=plt.subplots(1,2,figsize=(13,8))
-    fig.subplots_adjust(bottom=.52,top=.85)
+    fig,(nav,radar)=plt.subplots(1,2,figsize=(13,8.5))
+    fig.subplots_adjust(bottom=.55,top=.86)
     fig.canvas.manager.set_window_title('Week4 navigation and sensors')
     for ax,title in ((nav,'Pose / path / target (metres)'),(radar,'LiDAR / world axes (metres)')):
         ax.set(title=title,xlim=(-args.range_m,args.range_m),ylim=(-args.range_m,args.range_m),xlabel='x / m',ylabel='y / m')
@@ -403,7 +438,7 @@ def run_gui(receiver,stop,args):
                        extent=map_history.extent(),zorder=1)
     walls_patch=Patch(facecolor='#1c2024',label='maze walls')
     floor_patch=Patch(facecolor='#ddf2e3',edgecolor='#a8cdb2',label='explored floor')
-    start_marker,=nav.plot([0.0],[0.0],'g^',ms=8,zorder=3,label='start (0,0)')
+    start_marker,=nav.plot([0.0],[0.0],'g^',ms=8,zorder=3,label='start')
     planned,=nav.plot([],[],'--',color='#1b9e77',lw=1.8,zorder=4,label='planned route')
     next_leg=None
     planned_route=None
@@ -414,21 +449,77 @@ def run_gui(receiver,stop,args):
     target,=nav.plot([],[],'rx',ms=12,mew=2,zorder=7,label='target')
     cloud=radar.scatter([],[],s=5)
     fig.legend(handles=[walls_patch, floor_patch, planned, path, return_path, start_marker, target], loc='center',
-               bbox_to_anchor=(.5, .44), ncol=4, fontsize=8,
+               bbox_to_anchor=(.5, .48), ncol=4, fontsize=8,
                frameon=False, columnspacing=1.1, handlelength=1.6)
     title=fig.text(.07,.94,'DEMO - synthetic data' if args.demo else 'Week4 live telemetry',fontsize=16)
     status=fig.text(.07,.89,'Waiting for frames',fontsize=10)
-    details=fig.text(.07,.26,'',fontsize=7.5,family='monospace',va='top')
-    feedback=fig.text(.07,.275,'MAZE,x,y (-5..+5 m) | RETURN to trace back to (0,0). Click map to select; Send to run.',fontsize=9)
-    entry=TextBox(fig.add_axes([.13,.30,.43,.045]),'Command ',initial='MAZE,0,1.3')
-    send=Button(fig.add_axes([.58,.30,.08,.045]),'Send')
-    return_button=Button(fig.add_axes([.67,.30,.10,.045]),'RETURN',color='#d9f0df',hovercolor='#a6dba0')
-    stop_button=Button(fig.add_axes([.78,.30,.09,.045]),'STOP',color='#fddbc7',hovercolor='#f4a582')
-    reset=Button(fig.add_axes([.88,.30,.09,.045]),'RESET')
-    speed=Slider(fig.add_axes([.18,.372,.38,.028]),'Cruise (m/s)',.08,.40,
+    details=fig.text(.07,.245,'',fontsize=7.5,family='monospace',va='top')
+    feedback=fig.text(.07,.262,'Cell (0..4) or Metres (-5..+5 m) | RETURN goes back to initial start. Click map to pick metres.',fontsize=8.5)
+    # Standard 5x5 maze cell controls (no boundary lines rendered on map)
+    heading_labels=(('N','Dir: N (+Y 90)'), ('E','Dir: E (+X 0)'),
+                    ('S','Dir: S (-Y -90)'), ('W','Dir: W (-X 180)'))
+    heading_idx=0
+    auto_return_enabled=True
+    start_box=TextBox(fig.add_axes([.10,.415,.07,.038]),'Start ',initial='0,1')
+    dir_button=Button(fig.add_axes([.18,.415,.12,.038]),heading_labels[0][1])
+    set_start_btn=Button(fig.add_axes([.31,.415,.095,.038]),'Set Start',color='#deebf7',hovercolor='#9ecae1')
+    exit_box=TextBox(fig.add_axes([.455,.415,.07,.038]),'Exit ',initial='2,3')
+    auto_ret_btn=Button(fig.add_axes([.535,.415,.145,.038]),'Auto Return: ON',color='#c7e9c0',hovercolor='#a1d99b')
+    run_exit_btn=Button(fig.add_axes([.69,.415,.095,.038]),'Run Exit',color='#d9f0df',hovercolor='#a6dba0')
+    cell_preview=fig.text(.795,.426,'',fontsize=8,family='monospace')
+    entry=TextBox(fig.add_axes([.13,.295,.43,.042]),'Command ',initial='ROUND,1.75,2.45')
+    send=Button(fig.add_axes([.58,.295,.08,.042]),'Send Cmd')
+    return_button=Button(fig.add_axes([.67,.295,.10,.042]),'RETURN',color='#d9f0df',hovercolor='#a6dba0')
+    stop_button=Button(fig.add_axes([.78,.295,.09,.042]),'STOP',color='#fddbc7',hovercolor='#f4a582')
+    reset=Button(fig.add_axes([.88,.295,.09,.042]),'RESET')
+    def sync_exit_to_command():
+        try:
+            cmd_text,_=build_exit_command(exit_box.text,auto_return_enabled)
+            if entry.text!=cmd_text:
+                entry.set_val(cmd_text)
+        except ValueError:
+            pass
+    def refresh_cell_preview(*_):
+        try:
+            _,(sx,sy)=build_start_command(start_box.text,heading_labels[heading_idx][0])
+            s_txt=f'S({sx:.2f},{sy:.2f})'
+        except ValueError:
+            s_txt='S(err)'
+        try:
+            _,(ex,ey)=build_exit_command(exit_box.text,auto_return_enabled)
+            e_txt=f'E({ex:.2f},{ey:.2f})'
+        except ValueError:
+            e_txt='E(err)'
+        cell_preview.set_text(f'{s_txt} {e_txt}m')
+        fig.canvas.draw_idle()
+    def on_exit_text_change(*_):
+        refresh_cell_preview()
+        sync_exit_to_command()
+    refresh_cell_preview()
+    start_box.on_text_change(refresh_cell_preview)
+    exit_box.on_text_change(on_exit_text_change)
+    def cycle_heading(_):
+        nonlocal heading_idx
+        heading_idx=(heading_idx+1)%len(heading_labels)
+        dir_button.label.set_text(heading_labels[heading_idx][1])
+        refresh_cell_preview()
+    dir_button.on_clicked(cycle_heading)
+    def toggle_auto_return(_):
+        nonlocal auto_return_enabled
+        auto_return_enabled=not auto_return_enabled
+        auto_ret_btn.label.set_text('Auto Return: ON' if auto_return_enabled else 'Auto Return: OFF')
+        color='#c7e9c0' if auto_return_enabled else '#e0e0e0'
+        hover='#a1d99b' if auto_return_enabled else '#cccccc'
+        auto_ret_btn.color=color
+        auto_ret_btn.hovercolor=hover
+        auto_ret_btn.ax.set_facecolor(color)
+        sync_exit_to_command()
+        fig.canvas.draw_idle()
+    auto_ret_btn.on_clicked(toggle_auto_return)
+    speed=Slider(fig.add_axes([.18,.358,.38,.026]),'Cruise (m/s)',.08,.40,
                  valinit=.18,valstep=.01,valfmt='%.2f')
-    apply_speed=Button(fig.add_axes([.64,.365,.11,.045]),'Apply speed')
-    speed_status=fig.text(.77,.38,'Apply to set',fontsize=9)
+    apply_speed=Button(fig.add_axes([.64,.352,.11,.040]),'Apply speed')
+    speed_status=fig.text(.77,.366,'Apply to set',fontsize=9)
     def set_speed(_):
         try:
             receiver.send(f'SPEED,{speed.val:.3f}')
@@ -439,6 +530,24 @@ def run_gui(receiver,stop,args):
     def submit(text):
         try: receiver.send(text); feedback.set_text('Queued: '+text+'; waiting for firmware ACK')
         except (ValueError,ConnectionError) as exc: feedback.set_text(str(exc))
+    def on_set_start(_):
+        try:
+            cmd_text,(sx,sy)=build_start_command(start_box.text,heading_labels[heading_idx][0])
+            receiver.send(cmd_text)
+            start_marker.set_data([sx],[sy])
+            feedback.set_text(f'Queued: {cmd_text} -> ({sx:.2f}, {sy:.2f}) m; waiting for ACK')
+        except (ValueError,ConnectionError) as exc:
+            feedback.set_text(str(exc))
+    def on_run_exit(_):
+        try:
+            cmd_text,(ex,ey)=build_exit_command(exit_box.text,auto_return_enabled)
+            receiver.send(cmd_text)
+            mode='Start->Exit->Start' if auto_return_enabled else 'Exit only'
+            feedback.set_text(f'Queued: {cmd_text} ({mode}, target {ex:.2f}, {ey:.2f} m)')
+        except (ValueError,ConnectionError) as exc:
+            feedback.set_text(str(exc))
+    set_start_btn.on_clicked(on_set_start)
+    run_exit_btn.on_clicked(on_run_exit)
     send.on_clicked(lambda _:submit(entry.text))
     # TextBox also emits submit on focus loss. Only a deliberate action should
     # send a command, especially when the next mouse click is on STOP.
@@ -467,8 +576,9 @@ def run_gui(receiver,stop,args):
         x,y=round(event.xdata,2),round(event.ydata,2)
         if abs(x)>5 or abs(y)>5:
             feedback.set_text('Target outside X/Y +/-5 m'); return
-        entry.set_val(f'MAZE,{x:.2f},{y:.2f}')
-        feedback.set_text(f'Selected ({x:.2f}, {y:.2f}) m; press Send to run')
+        verb='ROUND' if auto_return_enabled else 'MAZE'
+        entry.set_val(f'{verb},{x:.2f},{y:.2f}')
+        feedback.set_text(f'Selected ({x:.2f}, {y:.2f}) m ({verb}); press Send to run')
     fig.canvas.mpl_connect('button_press_event',select_goal)
     history=RunHistory()
     points=deque(maxlen=3000)
@@ -493,6 +603,7 @@ def run_gui(receiver,stop,args):
             nav_time=imu_time=None
             for artist in (path,return_path,planned,pose,heading,target):
                 artist.set_data([],[])
+            start_marker.set_data([0.0],[0.0])
         for _ in range(4096):
             try: received,frame=receiver.events.get_nowait()
             except queue.Empty: break
@@ -502,9 +613,11 @@ def run_gui(receiver,stop,args):
             elif isinstance(frame,Ack):
                 history.update(frame)
                 feedback.set_text(f'ACK {frame.cmd_id}: {frame.status} - '+PLANNER_REASONS.get(frame.reason,frame.reason))
-                if frame.status=='OK' and frame.reason=='RESET_PENDING':
+                if frame.status=='OK' and frame.reason in ('RESET_PENDING','START_PENDING'):
                     map_history.reset_pending()
-                    feedback.set_text('RESET accepted: old walls cleared; rebuilding map')
+                    if frame.reason=='RESET_PENDING':
+                        start_marker.set_data([0.0],[0.0])
+                    feedback.set_text(f'{frame.reason}: old walls cleared; rebuilding map')
                     points.clear()
                     next_leg=None
                     planned_route=None
@@ -514,6 +627,11 @@ def run_gui(receiver,stop,args):
                         speed_status.set_text(f'Board: {int(value)/1000:.2f} m/s')
                 elif frame.reason=='SPEED_RANGE':
                     speed_status.set_text('Rejected: speed range')
+            elif isinstance(frame,Diagnostic) and frame.kind=='D' and len(frame.fields)>=5 and frame.fields[1]=='HOME':
+                try:
+                    start_marker.set_data([int(frame.fields[2])/1000.0],[int(frame.fields[3])/1000.0])
+                except ValueError:
+                    pass
             elif isinstance(frame,Diagnostic) and frame.kind=='D' and len(frame.fields)==5 and frame.fields[1]=='MAZE_LEG':
                 try:
                     next_leg=(int(frame.fields[2]),int(frame.fields[3])/1000,int(frame.fields[4])/1000)
@@ -538,7 +656,9 @@ def run_gui(receiver,stop,args):
         state=receiver.snapshot()
         while points and now-points[0][0]>3: points.popleft()
         imu_fresh=imu_time is not None and now-imu_time<1.5
-        map_fresh, map_title = map_display_status(latest_nav, imu_fresh, map_history.scan_time, now, receiver.latest_ack, connected=state['connected'])
+        s_diag=receiver.diagnostics.get('S')
+        imu_calibrating=(s_diag is not None and len(s_diag.fields)>=6 and s_diag.fields[5]=='0')
+        map_fresh, map_title = map_display_status(latest_nav, imu_fresh, map_history.scan_time, now, receiver.latest_ack, connected=state['connected'], imu_calibrating=imu_calibrating)
         # Keep historical cells on sensor/transport failure; clear only on
         # explicit RESET, reboot or a new map epoch (handled above).
         if map_history.dirty:

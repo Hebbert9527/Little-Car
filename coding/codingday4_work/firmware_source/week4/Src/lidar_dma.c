@@ -12,12 +12,12 @@ extern UART_HandleTypeDef huart1;
 enum
 {
     HAL_OPERATION_MS = 50,
-    STOP_SETTLE_MS = 15,
-    RESET_SETTLE_MS = 510,
-    DESCRIPTOR_TIMEOUT_MS = 10000,
+    STOP_SETTLE_MS = 40,
+    RESET_SETTLE_MS = 850,
+    DESCRIPTOR_TIMEOUT_MS = 2500,
     HALF_TIMEOUT_MS = 250,
     RETRY_DELAY_MS = 100,
-    RETRY_COOLDOWN_MS = 2000,
+    RETRY_COOLDOWN_MS = 500,
     FAST_ATTEMPTS = 3
 };
 
@@ -253,6 +253,19 @@ bool LidarDma_Start(void)
     return true;
 }
 
+static void drain_uart_rx(void)
+{
+    /* Clear stale ORE/FE/NE/PE flags and any residual bytes sitting in USART DR
+       from an interrupted stream or reset banner before starting circular DMA. */
+    __HAL_UART_CLEAR_OREFLAG(uart);
+    for (unsigned i = 0; i < 16U && (uart->Instance->SR & USART_SR_RXNE) != 0U; ++i)
+    {
+        volatile uint32_t dummy = uart->Instance->DR;
+        (void)dummy;
+    }
+    __HAL_UART_CLEAR_OREFLAG(uart);
+}
+
 static void send_scan(void)
 {
     if (!receiving)
@@ -262,6 +275,7 @@ static void send_scan(void)
             (void)operation_ok(HAL_BUSY);
             return;
         }
+        drain_uart_rx();
         uart_fault = sequence_fault = false;
         produced = consumed = 0U;
         had_event = false;
@@ -300,13 +314,29 @@ static void poll_descriptor(void)
         overrun();
         return;
     }
-    /* NDTR follows peripheral reads. In direct mode one byte can still
-       be in flight to SRAM, so wait for the first scan byte as well. */
-    if (remaining >= LIDAR_DMA_SIZE - sizeof scan_descriptor)
+    /* Compute how many bytes are safely written in the first half of rx_ring.
+       In direct mode leave a 1-byte guard while still in the first half. */
+    uint32_t received = (produced == 1U) ? LIDAR_DMA_HALF_SIZE : (LIDAR_DMA_SIZE - remaining);
+    if (received > LIDAR_DMA_HALF_SIZE)
+        received = LIDAR_DMA_HALF_SIZE;
+    const uint32_t safe_bytes = (produced == 1U) ? received : (received > 0U ? received - 1U : 0U);
+    if (safe_bytes < sizeof scan_descriptor)
         return;
 
+    /* Sliding search within the first half tolerates leading residual bytes or
+       a short reset banner instead of permanently looping on bad_descriptors. */
     __DMB();
-    const bool valid = memcmp(rx_ring, scan_descriptor, sizeof scan_descriptor) == 0;
+    int match_pos = -1;
+    const uint32_t max_pos = safe_bytes - (uint32_t)sizeof scan_descriptor;
+    for (uint32_t pos = 0; pos <= max_pos; ++pos)
+    {
+        if (rx_ring[pos] == scan_descriptor[0] &&
+            memcmp(&rx_ring[pos], scan_descriptor, sizeof scan_descriptor) == 0)
+        {
+            match_pos = (int)pos;
+            break;
+        }
+    }
     __DMB();
     if (!check_receiver())
         return;
@@ -314,15 +344,15 @@ static void poll_descriptor(void)
     {
         overrun();
     }
-    else if (!valid)
+    else if (match_pos >= 0)
+    {
+        prefix_bytes = (size_t)match_pos + sizeof scan_descriptor;
+        enter(LIDAR_DMA_STREAM);
+    }
+    else if (safe_bytes >= LIDAR_DMA_HALF_SIZE - 16U || produced == 1U)
     {
         ++stats.bad_descriptors;
         recover();
-    }
-    else
-    {
-        prefix_bytes = sizeof scan_descriptor;
-        enter(LIDAR_DMA_STREAM);
     }
 }
 
@@ -409,10 +439,11 @@ void LidarDma_ProcessBlock(const W4LidarBlock *block)
         return;
     }
 
-    /* The seven-byte descriptor exists only in session's first half. */
+    /* The seven-byte descriptor (plus any leading residual bytes) exists only in session's first half. */
     if (sequence != 1U) prefix_bytes = 0U;
+    if (prefix_bytes > sizeof staging) prefix_bytes = sizeof staging;
     const size_t len = sizeof staging - prefix_bytes;
-    LidarParser_Feed(staging + prefix_bytes, len);
+    if (len > 0U) LidarParser_Feed(staging + prefix_bytes, len);
     prefix_bytes = 0U;
     attempt = 1U; /* Verified progress restores fast retries. */
     ++stats.halves_delivered;

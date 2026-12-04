@@ -12,18 +12,20 @@
 #define PATH_MIN_SEG_LEN_M 0.002f
 #define TRACK_LOOKAHEAD_DIST_M 0.18f
 #define TRACK_LOOKAHEAD_CORNER_M 0.11f
-#define TRACK_HEADING_KP (w4_config.heading_kp)
-#define TRACK_MAX_YAW_RATE_DEG_S (w4_config.max_w*180.0f/W4_PI)
+#define TRACK_HEADING_KP (motion_heading_kp)
+#define TRACK_MAX_YAW_RATE_DEG_S (motion_max_yaw_deg_s)
 #define TRACK_TURN_SLOWDOWN_START_DEG 10.0f
-#define TRACK_TURN_SLOWDOWN_STOP_DEG 35.0f
+#define TRACK_TURN_SLOWDOWN_STOP_DEG 40.0f
 #define TRACK_GOAL_SLOWDOWN_DIST_M 0.25f
-#define TRACK_GOAL_STOP_DIST_M (w4_config.position_tol)
+#define TRACK_GOAL_STOP_DIST_M (motion_goal_tol_m > 0.0f ? motion_goal_tol_m : w4_config.position_tol)
 #define TRACK_MIN_LINEAR_M_S 0.08f
 #define TRACK_MAX_LINEAR_M_S (motion_speed_limit)
 #define TRACK_ENABLE_LINEAR_SLEW 1
 #define TRACK_LINEAR_ACCEL_LIMIT_M_S2 0.70f
 #define TRACK_LINEAR_DECEL_LIMIT_M_S2 1.00f
+#define TRACK_YAW_ACCEL_LIMIT_DEG_S2 750.0f
 #define TRACK_CORNER_PREVIEW_SPEED_M_S 0.20f
+#define TRACK_NO_REVERSE_SWITCH_GOAL_DIST_M 0.15f
 #define arm_cos_f32 cosf
 #define arm_sin_f32 sinf
 #define Robot_RadToDeg(x) ((x)*180.0f/W4_PI)
@@ -31,6 +33,7 @@ static void arm_sqrt_f32(float x,float *out) { *out=sqrtf(x); }
 typedef struct { float global_fast_x_m,global_fast_y_m,global_fast_theta_rad; } RobotState_t;
 typedef struct { const Point2D *path_ptr; int path_len; uint32_t sequence; } GlobalPathSnapshot;
 static float motion_dt=0.01f,motion_speed_limit=0.18f,motion_lookahead=0.18f;
+static float motion_max_yaw_deg_s=108.0f,motion_heading_kp=2.7f,motion_goal_tol_m=0.0f;
 #define TRACK_DIRECTION_FORWARD 1
 #define TRACK_DIRECTION_REVERSE (-1)
 #define TRACK_DIRECTION_SWITCH_DIST_M 0.04f
@@ -46,6 +49,7 @@ static uint32_t s_motion_path_sequence = 0U;
 static int s_last_projection_index = 0;
 static float s_progress_s_m = 0.0f;
 static float s_track_last_linear_cmd_m_s = 0.0f;
+static float s_track_last_yaw_cmd_deg_s = 0.0f;
 static int8_t s_track_direction = TRACK_DIRECTION_FORWARD;
 static uint8_t s_projection_stale_count = TRACK_PROJECTION_STALE_LIMIT;
 
@@ -142,6 +146,19 @@ static float Motion_Apply_Linear_Slew(float desired_linear_m_s)
     return desired_linear_m_s;
 }
 
+static float Motion_Apply_Yaw_Slew(float desired_yaw_deg_s)
+{
+    float max_step = TRACK_YAW_ACCEL_LIMIT_DEG_S2 * motion_dt;
+    float delta = desired_yaw_deg_s - s_track_last_yaw_cmd_deg_s;
+    if (delta > max_step) {
+        desired_yaw_deg_s = s_track_last_yaw_cmd_deg_s + max_step;
+    } else if (delta < -max_step) {
+        desired_yaw_deg_s = s_track_last_yaw_cmd_deg_s - max_step;
+    }
+    s_track_last_yaw_cmd_deg_s = desired_yaw_deg_s;
+    return desired_yaw_deg_s;
+}
+
 static float Motion_Compute_Turn_Scale(float abs_heading_error_deg)
 {
     if (abs_heading_error_deg <= TRACK_TURN_SLOWDOWN_START_DEG) {
@@ -236,12 +253,13 @@ static float Motion_Compute_Heading_Error_For_Direction(const Point2D* lookahead
     return Robot_RadToDeg(atan2f(lookahead_body_point->y, lookahead_body_point->x));
 }
 
-static void Motion_Update_Track_Direction(const Point2D* lookahead_body_point)
+static void Motion_Update_Track_Direction(const Point2D* lookahead_body_point, float goal_dist_m)
 {
     float forward_error;
     float reverse_error;
 
-    if ((lookahead_body_point == NULL) || (s_projection_stale_count != 0U)) {
+    if ((lookahead_body_point == NULL) || (s_projection_stale_count != 0U) ||
+        (goal_dist_m <= TRACK_NO_REVERSE_SWITCH_GOAL_DIST_M)) {
         return;
     }
 
@@ -292,7 +310,7 @@ static TrackingCommand Motion_Build_Tracking_Command(const RobotState_t* current
     cmd.goal_dist_m = Motion_Distance_Between(&robot_point, &cmd.goal_point);
 
     lookahead_body_point = Motion_MapPoint_To_BodyFrame(current_robot_state, &cmd.lookahead_point);
-    Motion_Update_Track_Direction(&lookahead_body_point);
+    Motion_Update_Track_Direction(&lookahead_body_point, cmd.goal_dist_m);
 
     direction = (s_track_direction == TRACK_DIRECTION_REVERSE) ? -1.0f : 1.0f;
     cmd.heading_error_deg = Motion_Compute_Heading_Error_For_Direction(&lookahead_body_point,
@@ -313,20 +331,24 @@ static TrackingCommand Motion_Build_Tracking_Command(const RobotState_t* current
         abs_heading_error_deg = Motion_Abs(cmd.heading_error_deg);
     }
 
-    // 计算角速度（无论是正走还是倒车，算出的有效偏差可以直接乘Kp）
+    // 计算角速度（自动随直线速度适配上限与增益，并做平滑加速度斜坡）
     cmd.yaw_rate_cmd_deg_s = TRACK_HEADING_KP * cmd.heading_error_deg;
     cmd.yaw_rate_cmd_deg_s = Motion_Clamp(cmd.yaw_rate_cmd_deg_s,
                                           -TRACK_MAX_YAW_RATE_DEG_S,
                                           TRACK_MAX_YAW_RATE_DEG_S);
 
-    cmd.goal_reached = (cmd.goal_dist_m <= w4_config.position_tol);
+    cmd.goal_reached = (cmd.goal_dist_m <= TRACK_GOAL_STOP_DIST_M);
 
     if (cmd.goal_reached) {
         cmd.linear_cmd_m_s = 0.0f;
         cmd.yaw_rate_cmd_deg_s = 0.0f;
+        s_track_last_linear_cmd_m_s = 0.0f;
+        s_track_last_yaw_cmd_deg_s = 0.0f;
         cmd.valid = true;
         return cmd;
     }
+
+    cmd.yaw_rate_cmd_deg_s = Motion_Apply_Yaw_Slew(cmd.yaw_rate_cmd_deg_s);
 
     // 计算线速度标量（直道快、前方急弯提前预减速、偏角与终点降速）
     desired_linear_m_s = Motion_Preview_Corner_Cap(s_progress_s_m);
@@ -356,7 +378,9 @@ static void Motion_Reset_Runtime_Path(void)
     s_last_projection_index = 0;
     s_progress_s_m = 0.0f;
     s_track_last_linear_cmd_m_s = 0.0f;
+    s_track_last_yaw_cmd_deg_s = 0.0f;
     s_track_direction = TRACK_DIRECTION_FORWARD;
+    motion_goal_tol_m = 0.0f;
     s_projection_stale_count = TRACK_PROJECTION_STALE_LIMIT;
     memset(s_motion_path_arc_len, 0, sizeof(s_motion_path_arc_len));
 
@@ -407,6 +431,14 @@ static void Motion_Load_New_Path(const GlobalPathSnapshot* path_snapshot,
             s_progress_s_m = projection.progress_s_m;
             s_last_projection_index = projection.segment_index;
             s_projection_stale_count = 0U;
+            /* Pick the faster initial travel direction (forward or reverse) right
+               at path load so RETURN exits dead-ends immediately without a 180 spin. */
+            Point2D look = Motion_Select_Lookahead_Point(s_progress_s_m);
+            Point2D body = Motion_MapPoint_To_BodyFrame(current_robot_state, &look);
+            float fwd_err = Motion_Abs(Motion_Compute_Heading_Error_For_Direction(&body, TRACK_DIRECTION_FORWARD));
+            float rev_err = Motion_Abs(Motion_Compute_Heading_Error_For_Direction(&body, TRACK_DIRECTION_REVERSE));
+            s_track_direction = (fwd_err > 95.0f && (rev_err + TRACK_DIRECTION_HYSTERESIS_DEG) < fwd_err)
+                ? TRACK_DIRECTION_REVERSE : TRACK_DIRECTION_FORWARD;
         } else {
             s_progress_s_m = 0.0f;
             s_track_direction = TRACK_DIRECTION_FORWARD;
@@ -567,6 +599,10 @@ static PathProjectionResult Motion_Find_Global_Projection(float robot_x, float r
 
 
 void W4Noetic_Reset(void) { Motion_Reset_Runtime_Path(); }
+void W4Noetic_SetGoalTol(float tol_m) {
+    motion_goal_tol_m = (isfinite(tol_m) && tol_m >= w4_config.position_tol && tol_m <= 0.15f)
+        ? tol_m : 0.0f;
+}
 void W4Noetic_Load(const Point2D *path,unsigned count,const W4Pose *pose) {
     RobotState_t r={pose->x_m,pose->y_m,pose->theta_rad};
     GlobalPathSnapshot p={path,(int)count,s_motion_path_sequence+1U};
@@ -574,19 +610,26 @@ void W4Noetic_Load(const Point2D *path,unsigned count,const W4Pose *pose) {
     Motion_Load_New_Path(&p,&r);
 }
 void W4Noetic_Swap(const Point2D *path,unsigned count,const W4Pose *pose) {
-    /* Seamless hot-swap during motion: preserve linear slew and direction. */
+    /* Seamless hot-swap during motion: preserve linear/yaw slew and direction. */
     float prev_v = s_track_last_linear_cmd_m_s;
+    float prev_w = s_track_last_yaw_cmd_deg_s;
     int8_t prev_dir = s_track_direction;
     RobotState_t r={pose->x_m,pose->y_m,pose->theta_rad};
     GlobalPathSnapshot p={path,(int)count,s_motion_path_sequence+1U};
     Motion_Load_New_Path(&p,&r);
     s_track_last_linear_cmd_m_s = prev_v;
+    s_track_last_yaw_cmd_deg_s = prev_w;
     s_track_direction = prev_dir;
 }
 W4NoeticCommand W4Noetic_Step(const W4Pose *pose,float speed,float dt) {
     W4NoeticCommand out={0};
     RobotState_t r={pose->x_m,pose->y_m,pose->theta_rad};
     motion_dt=dt; motion_speed_limit=speed;
+    /* Scale yaw rate cap and heading gain smoothly with cruise speed so higher
+       straight-line speeds turn crisply without dead-stopping at corners. */
+    float max_w_rad=fminf(w4_config.max_w,fmaxf(1.5f,1.30f+3.2f*speed));
+    motion_max_yaw_deg_s=max_w_rad*(180.0f/W4_PI);
+    motion_heading_kp=fminf(3.6f,fmaxf(w4_config.heading_kp,2.2f+3.0f*speed));
     /* Scale straight-line lookahead with speed to prevent hunting above 0.18 m/s. */
     motion_lookahead=fmaxf(TRACK_LOOKAHEAD_DIST_M,0.10f+0.55f*speed);
     if(s_motion_path_len==0U) return out;

@@ -1,4 +1,7 @@
 #include "w4_nav.h"
+#ifdef W4_MAZE
+#include "w4_maze.h"
+#endif
 #include "w4_rtos.h"
 #include "w4_runtime.h"
 #include <math.h>
@@ -33,15 +36,17 @@ static bool number(const char **p,float *out) {
 bool W4ParseCommand(const char *s,W4Command *c) {
     memset(c,0,sizeof *c);
     if(!strcmp(s,"STOP")) { c->type=W4_CMD_STOP; return true; }
-    bool maze=false;
+    W4CmdType kind=W4_CMD_GOTO;
+    const char *args=NULL;
 #ifdef W4_MAZE
     if(!strcmp(s,"RETURN")) { c->type=W4_CMD_RETURN; c->x_m=0.0f; c->y_m=0.0f; return true; }
-    maze=!strncmp(s,"MAZE,",5);
+    if(!strncmp(s,"MAZE,",5)) { kind=W4_CMD_MAZE; args=s+5; }
+    else if(!strncmp(s,"ROUND,",6)) { kind=W4_CMD_ROUND; args=s+6; }
 #endif
-    if(!maze && strncmp(s,"GOTO,",5)) return false;
-    s+=5;
-    if(!number(&s,&c->x_m)||*s++!=','||!number(&s,&c->y_m)||*s) return false;
-    c->type=maze?W4_CMD_MAZE:W4_CMD_GOTO; return true;
+    if(!args && !strncmp(s,"GOTO,",5)) { kind=W4_CMD_GOTO; args=s+5; }
+    if(!args) return false;
+    if(!number(&args,&c->x_m)||*args++!=','||!number(&args,&c->y_m)||*args) return false;
+    c->type=kind; return true;
 }
 void W4Bt_OnByteISR(uint8_t b) {
     if(isr_drop) { if(b=='\n') isr_drop=false; }
@@ -56,7 +61,6 @@ void W4Bt_OnErrorISR(void) {
 }
 static void dispatch(void) {
     W4Command c;
-#ifdef W4_REAR_FORWARD
     if(!strncmp(line,"SPEED,",6)) {
         const char *p=line+6;
         float value;
@@ -97,7 +101,6 @@ static void dispatch(void) {
                  lroundf(10000*cal.base[0]),lroundf(10000*cal.base[1]));
         W4Ack(next_id,"OK",reason); return;
     }
-#endif
     /* RESET is a local stopped-pose operation; keep the shared command enum frozen. */
     if(!strcmp(line,"RESET")) {
         if(++next_id==0) ++next_id;
@@ -105,6 +108,34 @@ static void dispatch(void) {
         else W4Ack(next_id,"REJECTED","RESET_REQUIRES_STOP_AND_IMU");
         return;
     }
+#ifdef W4_MAZE
+    /* Standard 5x5 maze start cell: START,gx,gy[,N|E|S|W|90|0|-90|180|270]
+       Each cell is 0.7 m wide; center is ((g + 0.5) * 0.7) m; enables implicit [0,3.5] bounds. */
+    if(!strncmp(line,"START,",6)) {
+        if(++next_id==0) ++next_id;
+        const char *p=line+6;
+        bool ok=(p[0]>='0' && p[0]<='4' && p[1]==',' && p[2]>='0' && p[2]<='4');
+        int gx=ok?(p[0]-'0'):0, gy=ok?(p[2]-'0'):0;
+        float theta=W4_PI/2.0f;
+        if(ok && p[3]!='\0') {
+            if(p[3]!=',') ok=false;
+            else {
+                const char *d=p+4;
+                if(!strcmp(d,"N")||!strcmp(d,"90")) theta=W4_PI/2.0f;
+                else if(!strcmp(d,"E")||!strcmp(d,"0")) theta=0.0f;
+                else if(!strcmp(d,"S")||!strcmp(d,"-90")||!strcmp(d,"270")) theta=-W4_PI/2.0f;
+                else if(!strcmp(d,"W")||!strcmp(d,"180")||!strcmp(d,"-180")) theta=W4_PI;
+                else ok=false;
+            }
+        }
+        if(!ok) { W4Ack(next_id,"REJECTED","BAD_START"); return; }
+        float sx_m=((float)gx+0.5f)*0.7f;
+        float sy_m=((float)gy+0.5f)*0.7f;
+        if(W4Nav_ResetPoseEx(sx_m,sy_m,theta,true)) W4Ack(next_id,"OK","START_PENDING");
+        else W4Ack(next_id,"REJECTED","RESET_REQUIRES_STOP_AND_IMU");
+        return;
+    }
+#endif
     if(!W4ParseCommand(line,&c)) { ++w4_stats.rx_invalid; W4Ack(0,"REJECTED","BAD_COMMAND"); return; }
     if(++next_id==0) ++next_id;
     c.cmd_id=next_id;
@@ -113,6 +144,9 @@ static void dispatch(void) {
         (void)osMessageQueuePut(Q_Cmd,&c,0,0);
         W4Ack(c.cmd_id,"STOPPED","STOP_LATCHED"); return;
     }
+#ifdef W4_MAZE
+    if(c.type==W4_CMD_RETURN) W4Maze_GetHome(&c.x_m,&c.y_m);
+#endif
     uint32_t k=W4Port_Lock();
     bool busy=w4_stop_pending||w4_reset_pending||w4_nav.state==W4_PLANNING||w4_nav.state==W4_TRACKING;
 #ifdef W4_MAZE

@@ -116,6 +116,7 @@ class MapStatusTests(unittest.TestCase):
         self.assertIn('3.0s',m.map_display_status(None,True,97,100)[1])
         self.assertTrue(m.map_display_status(None,True,99.9,100)[0])
         self.assertFalse(m.map_display_status(None,False,99.9,100)[0])
+        self.assertIn('calibrating',m.map_display_status(None,False,99.9,100,imu_calibrating=True)[1])
         self.assertIn('No mapped scan',m.map_display_status(None,True,None,100)[1])
 
 class PersistentMapTests(unittest.TestCase):
@@ -282,3 +283,22 @@ class ReturnAndFreeMapTests(unittest.TestCase):
         self.assertEqual(img.shape,(213,213,3))
         self.assertEqual(tuple(img[106,106]),(28,32,36))
         self.assertEqual(tuple(img[0,0]),(236,239,241))
+
+    def test_start_exit_helpers_and_auto_return_history(self):
+        import monitor as m
+        self.assertEqual(m.build_start_command('0,1','W'),('START,0,1,W',(0.35,1.05)))
+        self.assertEqual(m.build_exit_command('2,3',True),('ROUND,1.75,2.45',(1.75,2.45)))
+        self.assertEqual(m.build_exit_command('2,3',False),('MAZE,1.75,2.45',(1.75,2.45)))
+        h=m.RunHistory()
+        h.update(m.Ack(1,'OK','START_PENDING'))
+        h.update(m.Ack(2,'OK','MAZE_ACCEPTED'))
+        h.update(m.Navigation(0,50,2,'TRACKING',350,1050,1571,1750,2450,0,0))
+        h.update(m.Navigation(1,100,2,'TRACKING',1750,2450,1571,1750,2450,5,0))
+        h.update(m.Ack(2,'OK','AUTO_RETURN_STARTED'))
+        h.update(m.Navigation(2,150,2,'TRACKING',1000,1800,-1571,350,1050,2,0))
+        h.update(m.Navigation(3,200,2,'ARRIVED',350,1050,-1571,350,1050,4,0))
+        self.assertEqual(list(h.outbound_points),[(0.35,1.05),(1.75,2.45)])
+        self.assertEqual(list(h.return_points),[(1.0,1.8),(0.35,1.05)])
+        h.update(m.Ack(3,'OK','START_PENDING'))
+        self.assertFalse(h.outbound_points)
+        self.assertFalse(h.return_points)

@@ -1,2 +1,0 @@
-PASS navigation_maze (retry scenario only)
-1 Cortex-M4 software regressions passed. Not hardware or RTOS timing tests.

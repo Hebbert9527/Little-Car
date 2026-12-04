@@ -810,6 +810,201 @@ static void test_speed_adaptive_tracking(void) {
     reset_run();
 }
 
+/* Stage 22: Standard 5x5 START (4 orthogonal headings) + planner-only implicit [0,3.5] bounds
+   (must block out-of-maze routes while NEVER writing '#' boundary walls to telemetry). */
+static void test_start_headings_and_hidden_bounds(void) {
+    reset_run();
+    assert(!W4Maze_HasBounds());
+    const struct { const char *cmd; float x,y,th; } cases[]={
+        {"START,0,1,N\n",0.35f,1.05f,W4_PI/2.0f},
+        {"START,4,0,E\n",3.15f,0.35f,0.0f},
+        {"START,2,3,S\n",1.75f,2.45f,-W4_PI/2.0f},
+        {"START,4,4,W\n",3.15f,3.15f,W4_PI},
+    };
+    for(unsigned i=0;i<sizeof cases/sizeof cases[0];++i) {
+        send("STOP\n"); W4Control_Step(test_ms); W4Path_Poll();
+        test_ack[0]=0;
+        send(cases[i].cmd);
+        assert(strstr(test_ack,"START_PENDING"));
+        test_ms+=10; W4Control_Step(test_ms); W4Path_Poll();
+        assert(W4Maze_HasBounds());
+        assert(fabsf(w4_nav.pose.x_m-cases[i].x)<0.002f);
+        assert(fabsf(w4_nav.pose.y_m-cases[i].y)<0.002f);
+        assert(fabsf(W4Wrap(w4_nav.pose.theta_rad-cases[i].th))<0.01f);
+        float hx=0,hy=0; W4Maze_GetHome(&hx,&hy);
+        assert(fabsf(hx-cases[i].x)<0.002f && fabsf(hy-cases[i].y)<0.002f);
+    }
+    /* Reject invalid START cell or heading. */
+    test_ack[0]=0; send("START,5,0,N\n"); assert(strstr(test_ack,"BAD_START"));
+    test_ack[0]=0; send("START,0,1,NE\n"); assert(strstr(test_ack,"BAD_START"));
+    /* Start at (0,1) facing North: with NO LiDAR walls yet, emitted M rows must have ZERO '#'. */
+    send("STOP\n"); W4Control_Step(test_ms); W4Path_Poll();
+    send("START,0,1,N\n"); test_ms+=10; W4Control_Step(test_ms);
+    test_map[0]=0;
+    for(unsigned i=0;i<8;++i) {
+        test_ms+=120; W4Path_Poll();
+        if(test_map[0]=='M') assert(strchr(test_map,'#')==NULL);
+    }
+    /* Target outside [0,3.5] must be rejected by implicit bounds (MAP_BOUNDS). */
+    test_ack[0]=0;
+    send("MAZE,-0.35,1.05\n");
+    for(unsigned i=0;i<6;++i) { test_ms+=100; W4Path_Poll(); }
+    assert(strstr(test_ack,"MAP_BOUNDS"));
+    /* Target inside [0,3.5] succeeds without routing outside [0,3.5]. */
+    send("STOP\n"); W4Control_Step(test_ms); W4Path_Poll();
+    test_ack[0]=0;
+    send("MAZE,0.35,2.45\n");
+    for(unsigned i=0;i<6;++i) { test_ms+=100; W4Path_Poll(); }
+    assert(strstr(test_ack,"MAZE_ACCEPTED") && W4Maze_RouteCount()>=2);
+    /* Ordinary RESET clears bounds and returns home to (0,0). */
+    reset_run();
+    assert(!W4Maze_HasBounds());
+    float hx=1,hy=1; W4Maze_GetHome(&hx,&hy);
+    assert(fabsf(hx)<1e-5f && fabsf(hy)<1e-5f);
+}
+
+/* Helper scan inside the 3.5x3.5 m outer maze box for stages 23-24. */
+static void standard_box_scan(void) {
+    for(int deg=0;deg<360;deg+=6) {
+        float a=w4_nav.pose.theta_rad-deg*W4_PI/180.0f;
+        float c=cosf(a), s=sinf(a);
+        float dx=fabsf(c)>0.001f?((c>0?3.5f:0.0f)-w4_nav.pose.x_m)/c:10.0f;
+        float dy=fabsf(s)>0.001f?((s>0?3.5f:0.0f)-w4_nav.pose.y_m)/s:10.0f;
+        float d=fminf(dx,dy);
+        if(d>0.05f && d<6.0f) W4Maze_Point((float)deg,1000.0f*d,12,deg==0,test_ms);
+    }
+    W4Path_Poll();
+}
+
+/* Stage 23: Manual MAZE (auto-return OFF) + RETURN goes back to non-zero START (0,1). */
+static void test_return_to_non_zero_start(void) {
+    reset_run();
+    send("START,0,1,E\n");
+    test_ms+=10; W4Control_Step(test_ms); W4Path_Poll();
+    for(unsigned i=0;i<4;++i) { test_ms+=100; standard_box_scan(); }
+    test_ack[0]=0;
+    send("MAZE,1.05,1.05\n");
+    W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED") && !W4Maze_AutoReturnPending());
+    float counts_l=test_left_count,counts_r=test_right_count,vl=0,vr=0;
+    for(unsigned tick=0;tick<3000 && w4_nav.state!=W4_ARRIVED;++tick) {
+        vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+        vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10; W4Control_Step(test_ms);
+        if(tick%20==0) standard_box_scan();
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+    }
+    assert(w4_nav.state==W4_ARRIVED && hypotf(w4_nav.pose.x_m-1.05f,w4_nav.pose.y_m-1.05f)<0.08f);
+    /* Manual RETURN must target Start (0.35, 1.05), NOT (0, 0). */
+    test_ack[0]=0;
+    send("RETURN\n");
+    W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"RETURN_ACCEPTED"));
+    assert(fabsf(w4_nav.target_x-0.35f)<0.01f && fabsf(w4_nav.target_y-1.05f)<0.01f);
+    for(unsigned tick=0;tick<3000 && w4_nav.state!=W4_ARRIVED;++tick) {
+        vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+        vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10; W4Control_Step(test_ms);
+        if(tick%20==0) standard_box_scan();
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+    }
+    assert(w4_nav.state==W4_ARRIVED && hypotf(w4_nav.pose.x_m-0.35f,w4_nav.pose.y_m-1.05f)<0.08f);
+    reset_run();
+}
+
+/* Stage 24: Autonomous Start -> Exit -> Start via ROUND without manual RETURN. */
+static void test_auto_roundtrip_start_exit_start(void) {
+    reset_run();
+    send("START,0,1,N\n");
+    test_ms+=10; W4Control_Step(test_ms); W4Path_Poll();
+    for(unsigned i=0;i<4;++i) { test_ms+=100; standard_box_scan(); }
+    test_ack[0]=0;
+    send("ROUND,0.35,1.75\n");
+    W4Path_Poll(); W4Path_Poll();
+    assert(strstr(test_ack,"MAZE_ACCEPTED") && W4Maze_AutoReturnPending());
+    float counts_l=test_left_count,counts_r=test_right_count,vl=0,vr=0;
+    bool saw_auto_return=false, reached_exit_zone=false;
+    for(unsigned tick=0;tick<6000 && w4_nav.state!=W4_ARRIVED;++tick) {
+        vl+=0.08f*(copysignf(1.65f*fmaxf(0,fabsf(test_pwm_l)-0.08f),test_pwm_l)-vl);
+        vr+=0.08f*(copysignf(1.34f*fmaxf(0,fabsf(test_pwm_r)-0.08f),test_pwm_r)-vr);
+        counts_l+=vl*.01f*w4_config.cpr_r/(W4_PI*w4_config.diameter_r_m);
+        counts_r+=vr*.01f*w4_config.cpr_l/(W4_PI*w4_config.diameter_l_m);
+        test_left_count=(uint16_t)lroundf(counts_l); test_right_count=(uint16_t)lroundf(counts_r);
+        test_gyro=(vr-vl)/w4_config.track_m; test_heading=W4Wrap(test_heading+.01f*test_gyro);
+        test_ms+=10; W4Control_Step(test_ms);
+        if(hypotf(w4_nav.pose.x_m-0.35f,w4_nav.pose.y_m-1.75f)<0.08f) reached_exit_zone=true;
+        if(strstr(test_ack,"AUTO_RETURN_STARTED")) saw_auto_return=true;
+        if(tick%20==0) standard_box_scan();
+        W4Path_Poll();
+        assert(w4_nav.state!=W4_FAULT && w4_nav.fault==0);
+    }
+    assert(reached_exit_zone && saw_auto_return);
+    assert(w4_nav.state==W4_ARRIVED && hypotf(w4_nav.pose.x_m-0.35f,w4_nav.pose.y_m-1.05f)<0.08f);
+    assert(test_pwm_l==0 && test_pwm_r==0);
+    reset_run();
+}
+
+/* Stage 25: Permanent wall memory in static maze (state=7 never erodes),
+   speed-adaptive yaw rate scaling, and immediate reverse-start on rear paths. */
+static void test_wall_memory_and_smooth_yaw(void) {
+    reset_run();
+    send("START,0,1,N\n");
+    test_ms+=10; W4Control_Step(test_ms); W4Path_Poll();
+    assert(W4Maze_HasBounds());
+    /* 5 scans (4 published hits) at 0.35 m ahead (y = 1.40 m => row 106+28=134, col 106+7=113)
+       lock the static maze wall into state=7. */
+    for(unsigned i=0;i<5;++i) {
+        test_ms+=100; W4Control_Step(test_ms);
+        for(int deg=0;deg<360;deg+=3) {
+            float rad=deg*W4_PI/180.0f;
+            float d=(cosf(rad)>0.2f && fabsf(tanf(rad))<0.7f)?(350.0f/cosf(rad)):1200.0f;
+            W4Maze_Point((float)deg,d,12,deg==0,test_ms);
+        }
+        W4Path_Poll();
+    }
+    assert(mapped_cell(MAX_GRID_SIZE/2+28,MAX_GRID_SIZE/2+7)=='#');
+    /* Even after 8 pass-through scans directly across that locked wall, it must stay '#'. */
+    for(unsigned i=0;i<8;++i) {
+        test_ms+=100; W4Control_Step(test_ms);
+        for(int deg=0;deg<360;deg+=3)
+            W4Maze_Point((float)deg,1500.0f,12,deg==0,test_ms);
+        W4Path_Poll();
+    }
+    assert(mapped_cell(MAX_GRID_SIZE/2+28,MAX_GRID_SIZE/2+7)=='#');
+
+    /* Speed-adaptive yaw rate: 0.40 m/s cruise allows faster turning (>2.0 rad/s) than 0.18 m/s. */
+    Point2D turn_path[21];
+    for(unsigned i=0;i<=20;++i) turn_path[i]=(Point2D){0.05f*(float)i,0.0f};
+    W4Pose p_turn={test_ms,0.0f,0.0f,W4_PI/2.0f,1}; /* facing +Y, path goes +X (-90 deg) */
+    W4Noetic_Load(turn_path,21,&p_turn);
+    W4NoeticCommand c_slow={0}, c_fast={0};
+    for(unsigned i=0;i<60;++i) c_slow=W4Noetic_Step(&p_turn,0.18f,0.01f);
+    W4Noetic_Load(turn_path,21,&p_turn);
+    for(unsigned i=0;i<60;++i) c_fast=W4Noetic_Step(&p_turn,0.40f,0.01f);
+    assert(c_slow.valid && c_fast.valid);
+    assert(fabsf(c_fast.w) > fabsf(c_slow.w) + 0.4f);
+    assert(fabsf(c_fast.w) > 2.2f);
+
+    /* Path directly behind robot (-Y while facing +Y) starts in reverse immediately. */
+    Point2D rear_path[15];
+    for(unsigned i=0;i<15;++i) rear_path[i]=(Point2D){0.0f,-0.05f*(float)i};
+    W4Pose p_rear={test_ms,0.0f,0.0f,W4_PI/2.0f,1};
+    W4Noetic_Load(rear_path,15,&p_rear);
+    W4NoeticCommand c_rev=W4Noetic_Step(&p_rear,0.25f,0.01f);
+    assert(c_rev.valid && c_rev.v < 0.0f);
+    reset_run();
+}
+
 #ifndef TEST_STAGE
 #define TEST_STAGE 0
 #endif
@@ -849,6 +1044,10 @@ int main(void) {
     if(TEST_STAGE==0 || TEST_STAGE==19) { maze_test_stage=19; test_goal_clamping_closed_loop(); }
     if(TEST_STAGE==0 || TEST_STAGE==20) { maze_test_stage=20; test_icp_3dof_yaw_correction(); }
     if(TEST_STAGE==0 || TEST_STAGE==21) { maze_test_stage=21; test_speed_adaptive_tracking(); }
+    if(TEST_STAGE==0 || TEST_STAGE==22) { maze_test_stage=22; test_start_headings_and_hidden_bounds(); }
+    if(TEST_STAGE==0 || TEST_STAGE==23) { maze_test_stage=23; test_return_to_non_zero_start(); }
+    if(TEST_STAGE==0 || TEST_STAGE==24) { maze_test_stage=24; test_auto_roundtrip_start_exit_start(); }
+    if(TEST_STAGE==0 || TEST_STAGE==25) { maze_test_stage=25; test_wall_memory_and_smooth_yaw(); }
     reset_run(); assert(!W4Maze_Fresh(test_ms));
     return 0;
 }

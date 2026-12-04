@@ -5,8 +5,6 @@ build/maze/obj/Core/Src/syscalls.o
 build/maze/obj/Core/Src/sysmem.o
 build/maze/obj/Core/Src/system_stm32f4xx.o
 build/maze/obj/Core/Src/w4_encoder_ab_diag.o
-build/maze/obj/Core/Src/w4_motor_pulse_diag.o
-build/maze/obj/Core/Src/w4_motor_speed_diag.o
 build/maze/obj/Core/Src/week3_board.o
 build/maze/obj/week4/Src/lidar_dma.o
 build/maze/obj/week4/Src/lidar_parser.o
@@ -23,6 +21,10 @@ build/maze/obj/week4/Src/w4_imu_rtos.o
 build/maze/obj/week4/Src/w4_integration.o
 build/maze/obj/week4/Src/w4_maze.o
 build/maze/obj/week4/Src/w4_motor.o
+build/maze/obj/week4/Src/w4_noetic_motion.o
+build/maze/obj/week4/Src/w4_noetic_path_smoother.o
+build/maze/obj/week4/Src/w4_noetic_planner_algo.o
+build/maze/obj/week4/Src/w4_noetic_priority_queue.o
 build/maze/obj/week4/Src/w4_oled.o
 build/maze/obj/week4/Src/w4_path.o
 build/maze/obj/week4/Src/w4_period.o

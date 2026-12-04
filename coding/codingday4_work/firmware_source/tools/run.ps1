@@ -16,14 +16,13 @@ if (-not (Test-Path -LiteralPath $pythonExe)) {
     if (-not $pythonCommand) { throw 'Python 3.10 or newer is required. Install Python or add it to PATH.' }
     $pythonExe = $pythonCommand.Source
 }
-foreach ($folder in @('logs','.runtime','.runtime\mpl','.runtime\tmp','.runtime\pip-cache','.runtime\pycache','.runtime\cache')) {
+foreach ($folder in @('logs','.runtime','.runtime\mpl','.runtime\tmp','.runtime\pycache','.runtime\cache')) {
     New-Item -ItemType Directory -Path (Join-Path $projectRoot $folder) -Force | Out-Null
 }
 $env:MPLCONFIGDIR = Join-Path $projectRoot '.runtime\mpl'
 $env:TEMP = Join-Path $projectRoot '.runtime\tmp'
 $env:TMP = $env:TEMP
 $env:TMPDIR = $env:TEMP
-$env:PIP_CACHE_DIR = Join-Path $projectRoot '.runtime\pip-cache'
 $env:PYTHONPYCACHEPREFIX = Join-Path $projectRoot '.runtime\pycache'
 $env:XDG_CACHE_HOME = Join-Path $projectRoot '.runtime\cache'
 $env:PYTHONDONTWRITEBYTECODE = '1'
@@ -46,6 +45,6 @@ switch ($Mode) {
         else { & $pythonExe -B tools\build.py }
     }
     'Test' { & $pythonExe -B tools\test_python.py }
-    'FirmwareTest' { & $pythonExe -B tools\test_arm.py }
+    'FirmwareTest' { & $pythonExe -B ..\run_cortex_tests.py }
 }
 exit $LASTEXITCODE

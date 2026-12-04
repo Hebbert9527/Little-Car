@@ -42,10 +42,18 @@ static Scan accumulating,published,working;
 static bool synchronized,ready,ack_pending;
 static volatile uint32_t epoch,scan_epoch,active,last_scan;
 static volatile bool fresh,need_leg,immediate_blocked,final_leg,returning_mode;
+static volatile bool auto_return_mode,auto_return_trigger;
+static volatile uint32_t auto_return_cmd_id;
+static float home_x,home_y;
+static volatile bool bounds_active;
+#define MAZE_WORLD_MIN_X 0.0f
+#define MAZE_WORLD_MAX_X 3.5f
+#define MAZE_WORLD_MIN_Y 0.0f
+#define MAZE_WORLD_MAX_Y 3.5f
 static volatile uint32_t route_seq;
 /* Persistent 5 cm map and planner share packed evidence; no duplicated map. */
 static uint8_t grid[MAX_MAP_BYTES];
-static ServerMap planner_map={grid,CELL_M,WIDTH};
+static ServerMap planner_map={.grid=grid,.res=CELL_M,.grid_size=WIDTH};
 static uint8_t changed_rows[(WIDTH+7)/8];
 static float offset_x,offset_y,offset_theta;
 static float tf_cos=1.0f,tf_sin=0.0f;
@@ -150,6 +158,27 @@ void W4Maze_RequestReplan(void) { need_leg=true; }
 bool W4Maze_GoalClamped(void) { return goal_clamped; }
 unsigned W4Maze_TrailCount(void) { return trail_len; }
 float W4Maze_IcpThetaRad(void) { return offset_theta; }
+void W4Maze_GetHome(float *x_m,float *y_m) {
+    uint32_t key=W4Port_Lock();
+    float hx=home_x, hy=home_y;
+    W4Port_Unlock(key);
+    if(x_m) *x_m=hx;
+    if(y_m) *y_m=hy;
+}
+bool W4Maze_HasBounds(void) { return bounds_active; }
+bool W4Maze_AutoReturnPending(void) { return auto_return_mode && !returning_mode; }
+void W4Maze_TriggerAutoReturn(uint32_t id) {
+    uint32_t key=W4Port_Lock();
+    if(active==id && auto_return_mode && !returning_mode) {
+        auto_return_mode=false;
+        auto_return_trigger=true;
+        auto_return_cmd_id=id;
+        route_ready=false;
+        immediate_blocked=false;
+        need_leg=true;
+    }
+    W4Port_Unlock(key);
+}
 
 static void prox_clear(ProxAccum *a,uint32_t ep) {
     for(unsigned s=0;s<4;++s) { a->min1[s]=9.99f; a->min2[s]=9.99f; }
@@ -192,7 +221,11 @@ void W4Maze_NotifyBump(const W4Pose *bump_pose,int8_t side) {
 }
 
 static void trail_reset(void) {
-    trail_x[0]=0; trail_y[0]=0; trail_len=1;
+    float hx,hy;
+    W4Maze_GetHome(&hx,&hy);
+    trail_x[0]=(int16_t)lroundf(hx*1000.0f);
+    trail_y[0]=(int16_t)lroundf(hy*1000.0f);
+    trail_len=1;
 }
 static void trail_record(float x_m,float y_m) {
     if(!isfinite(x_m)||!isfinite(y_m)) return;
@@ -232,20 +265,25 @@ static void trail_record(float x_m,float y_m) {
     ++trail_len;
 }
 
-void W4Maze_Begin(uint32_t id,bool returning) {
+void W4Maze_Begin(uint32_t id,bool returning,bool auto_return) {
     active=id; returning_mode=returning; ack_pending=true;
     immediate_blocked=false; blocked_streak=0; previous_len=0; route_number=0;
     waiting_for_route=false; route_ready=false; route_is_trail_fallback=false; need_leg=true;
     goal_clamped=false;
     uint32_t key=W4Port_Lock();
+    auto_return_mode=(!returning && auto_return);
+    auto_return_trigger=false;
+    auto_return_cmd_id=0;
     bump_pending=false;
     W4Port_Unlock(key);
     plan_stamp=W4Port_Millis()-300U; last_plan_scan=UINT32_MAX;
 }
-/* Called by the control task when the odometry origin changes. */
-void W4Maze_Reset(void) {
+/* Called by the control task under W4Port_Lock when the odometry origin changes. */
+void W4Maze_Reset(float home_x_m,float home_y_m,bool maze_bounds) {
     ++epoch; active=0; fresh=false; route_ready=false; route_is_trail_fallback=false; aim_valid=false;
     immediate_blocked=false; returning_mode=false; blocked_streak=0;
+    auto_return_mode=false; auto_return_trigger=false; auto_return_cmd_id=0;
+    home_x=home_x_m; home_y=home_y_m; bounds_active=maze_bounds;
     goal_clamped=false; bump_pending=false; prox_pub.valid=false;
 }
 
@@ -475,8 +513,8 @@ static void register_scan(const W4Pose *p) {
     if(hypotf(new_cx-old_cx,new_cy-old_cy)<=0.030f &&
        fabsf(W4Wrap(tt-offset_theta))<=0.035f) {
         float clamped_th=fmaxf(-0.25f,fminf(0.25f,tt));
-        float sx=fmaxf(-0.08f,fminf(0.08f,new_cx-rx0));
-        float sy=fmaxf(-0.08f,fminf(0.08f,new_cy-ry0));
+        float sx=fmaxf(-0.18f,fminf(0.18f,new_cx-rx0));
+        float sy=fmaxf(-0.18f,fminf(0.18f,new_cy-ry0));
         float fct=cosf(clamped_th), fst=sinf(clamped_th);
         set_icp_tf((rx0+sx)-(fct*rx0-fst*ry0), (ry0+sy)-(fst*rx0+fct*ry0), clamped_th);
     }
@@ -789,7 +827,9 @@ static bool build_trail_return_route(float cur_x,float cur_y) {
         if(out_len<MAX_PATH_LEN) raw_path[out_len++]=next;
     }
     if(out_len<2) {
-        raw_path[out_len++]=(Point2D){0.0f,0.0f};
+        float hx,hy;
+        W4Maze_GetHome(&hx,&hy);
+        raw_path[out_len++]=(Point2D){hx,hy};
     }
     commit_route(raw_path,out_len);
     return true;
@@ -811,6 +851,7 @@ bool W4Maze_LoadRoute(uint32_t id,const W4Pose *pose,bool hot_swap,uint32_t *loa
     return true;
 }
 W4NoeticCommand W4Maze_Track(const W4Pose *pose,float speed,float dt) {
+    W4Noetic_SetGoalTol(returning_mode?0.07f:w4_config.position_tol);
     W4NoeticCommand cmd=W4Noetic_Step(pose,speed,dt);
     uint32_t key=W4Port_Lock();
     track_aim=cmd.lookahead; aim_valid=cmd.valid; route_index=cmd.index;
@@ -947,9 +988,18 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     static uint32_t last_path_tx;
     uint32_t version=epoch;
     if(map_epoch!=version) {
+        uint32_t key=W4Port_Lock();
+        bool use_bounds=bounds_active;
+        float hx=home_x, hy=home_y;
+        W4Port_Unlock(key);
         memset(grid,0,sizeof grid);
         memset(changed_rows,0,sizeof changed_rows);
         diff_clear();
+        planner_map.has_bounds=use_bounds;
+        planner_map.min_x=MAZE_WORLD_MIN_X+planner_origin;
+        planner_map.max_x=MAZE_WORLD_MAX_X+planner_origin;
+        planner_map.min_y=MAZE_WORLD_MIN_Y+planner_origin;
+        planner_map.max_y=MAZE_WORLD_MAX_Y+planner_origin;
         set_icp_tf(0.0f,0.0f,0.0f);
         map_shift_x=map_shift_y=0;
         track_speed_mps=0;
@@ -957,6 +1007,11 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
         previous_len=0; route_ready=false; route_is_trail_fallback=false; aim_valid=false;
         immediate_blocked=false; blocked_streak=0; goal_clamped=false;
         trail_reset();
+        char hline[80];
+        int hlen=snprintf(hline,sizeof hline,"D,%lu,HOME,%ld,%ld,%u\n",
+            (unsigned long)W4Port_Millis(),lroundf(hx*1000.0f),lroundf(hy*1000.0f),
+            use_bounds?1U:0U);
+        if(hlen>0 && hlen<(int)sizeof hline) (void)W4Telemetry_SubmitLine(hline,(uint16_t)hlen);
     }
     if(n->pose.valid) {
         trail_record(n->pose.x_m,n->pose.y_m);
@@ -984,18 +1039,42 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
             scan_mark(i,2);
         }
         /* Iterate row-major (y outer, x inner) so incremental diff tokens along
-           the same row naturally coalesce into compact horizontal RLE runs. */
+           the same row naturally coalesce into compact horizontal RLE runs.
+           In static maze mode (planner_map.has_bounds), a confirmed wall hit
+           again promotes 6 -> 7 (permanent memory wall) and is never erased back
+           to '.', preventing wall gaps that make RETURN re-explore the maze. */
+        bool static_maze=planner_map.has_bounds;
         for(unsigned y=0;y<WIDTH;++y) {
             for(unsigned x=0;x<WIDTH;++x) {
                 int i=(int)(x*WIDTH+y);
                 unsigned state=map_state(&planner_map,i),next=state;
                 unsigned flags=(scan_flags[i/4]>>((i%4)*2))&3U;
-                if(flags&2U) next=state>=4?6:state==2?3:state==3?6:2;
-                else if(state>=4) {
-                    /* Erode on clean pass-through; keep current score unchanged when
-                       occluded or missed between beams so 5 cm ghosts can clear. */
-                    next=(flags&1U)?(state==4?1:state-1):state;
-                } else if(state==2 || state==3) next=(flags&1U)?1:0;
+                if(flags&2U) {
+                    if(state>=6U) next=static_maze?7U:6U;
+                    else if(state>=4U) next=6U;
+                    else if(state==3U) next=6U;
+                    else if(state==2U) next=3U;
+                    else next=2U;
+                } else if(state==7U) {
+                    /* Permanent memory wall: never erased by pass-through rays. */
+                    next=7U;
+                } else if(state>=4U) {
+                    bool protect_wall=false;
+                    if(static_maze && (flags&1U)) {
+                        /* Protect confirmed wall segments touching a locked wall
+                           so endpoints/corners never open a gap; isolated bump
+                           stamps (state=5) with no locked neighbor still clear. */
+                        int n0=cell((int)x-1,(int)y), n1=cell((int)x+1,(int)y);
+                        int n2=cell((int)x,(int)y-1), n3=cell((int)x,(int)y+1);
+                        protect_wall=(n0>=0 && map_state(&planner_map,n0)==7U) ||
+                                     (n1>=0 && map_state(&planner_map,n1)==7U) ||
+                                     (n2>=0 && map_state(&planner_map,n2)==7U) ||
+                                     (n3>=0 && map_state(&planner_map,n3)==7U);
+                    }
+                    /* Erode on clean pass-through unless locked/protected; keep
+                       unchanged when occluded or missed between beams. */
+                    next=((flags&1U) && !protect_wall)?(state==4U?1U:state-1U):state;
+                } else if(state==2U || state==3U) next=(flags&1U)?1U:0U;
                 uint8_t old_vis=vis_of(state), new_vis=vis_of(next);
                 if(old_vis!=new_vis) {
                     bool wall_change=(old_vis==2U || new_vis==2U);
@@ -1047,6 +1126,29 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     if(got_bump && n->pose.valid && W4Maze_Active(n->cmd_id)) {
         apply_bump_stamp(n->pose.x_m,n->pose.y_m,bx,by,bth,bside);
     }
+    bool got_auto_ret=false;
+    uint32_t auto_ret_id=0;
+    key=W4Port_Lock();
+    if(auto_return_trigger) {
+        got_auto_ret=true;
+        auto_ret_id=auto_return_cmd_id;
+        auto_return_trigger=false;
+    }
+    W4Port_Unlock(key);
+    if(got_auto_ret && W4Maze_Active(n->cmd_id) && auto_ret_id==n->cmd_id) {
+        returning_mode=true;
+        ack_pending=false;
+        immediate_blocked=false;
+        blocked_streak=0;
+        previous_len=0;
+        waiting_for_route=false;
+        route_ready=false;
+        route_is_trail_fallback=false;
+        goal_clamped=false;
+        plan_stamp=W4Port_Millis()-1500U;
+        last_plan_scan=UINT32_MAX;
+        need_leg=true;
+    }
     /* Fast incremental 'U' diff frames plus rolling 'M' row sweep for self-healing. */
     publish_diff(version);
     publish_row(version);
@@ -1082,7 +1184,9 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
     float sx_m,sy_m,gx_m,gy_m;
     odom_to_map(n->pose.x_m,n->pose.y_m,&sx_m,&sy_m);
     if(returning_mode) {
-        odom_to_map(0.0f,0.0f,&gx_m,&gy_m);
+        float hx,hy;
+        W4Maze_GetHome(&hx,&hy);
+        odom_to_map(hx,hy,&gx_m,&gy_m);
         ok=plan(sx_m,sy_m,gx_m,gy_m,true);
         if(!ok) ok=plan(sx_m,sy_m,gx_m,gy_m,false);
         if(!ok) { ok=build_trail_return_route(n->pose.x_m,n->pose.y_m); used_trail=ok; }
@@ -1091,7 +1195,7 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
         ok=plan(sx_m,sy_m,gx_m,gy_m,false);
     }
     key=W4Port_Lock();
-    if(!need_leg || w4_stop_pending ||
+    if(!need_leg || w4_stop_pending || auto_return_trigger ||
        (w4_nav.state!=W4_PLANNING && w4_nav.state!=W4_TRACKING) ||
        w4_nav.cmd_id!=n->cmd_id || epoch!=version) { W4Port_Unlock(key); return; }
     if(!ok) {

@@ -1,15 +1,8 @@
-/* Dual A/B hardware-counter initialization for navigation and diagnostics.
- * Right: E1B PA6/TIM3_CH1, E1A PA7/TIM3_CH2.
- * Left:  E2A PC6/TIM8_CH1, E2B PC7/TIM8_CH2.
- * Counters are unsigned 16-bit registers, incrementing or decrementing in x4
- * encoder mode. Their polarity and counts/revolution require physical tests.
- * No interrupt, motor output, odometry or calibration flag is enabled here.
+/* Dual A/B hardware quadrature-encoder initialization.
+ * Right physical wheel: E1B PA6/TIM3_CH1, E1A PA7/TIM3_CH2.
+ * Left physical wheel:  E2A PC6/TIM8_CH1, E2B PC7/TIM8_CH2.
+ * Counters are unsigned 16-bit registers counting in x4 encoder mode.
  */
-#if defined(W4_ENCODER_AB_DIAG) || defined(W4_DUAL_ENCODER)
-#if defined(W4_ENCODER_AB_DIAG) && defined(W4_CALIBRATED)
-#error The encoder diagnostic build must not enable motion calibration
-#endif
-
 #include "stm32f4xx_hal.h"
 #include "w4_encoder_ab_diag.h"
 
@@ -65,4 +58,3 @@ int W4EncoderAbDiag_Start(void)
         return 0;
     return 1;
 }
-#endif
