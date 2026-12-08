@@ -251,6 +251,14 @@ static void tx_diagnostics(uint32_t now)
         (unsigned long)(t.jitter_cycles.max/mhz),(unsigned long)t.deadline_misses,
         (unsigned long)t.stack_free_min);
     if(n>0&&n<(int)sizeof line)(void)W4Telemetry_SubmitLine(line,(uint16_t)n);
+    const volatile LidarDma_Stats *ls = LidarDma_GetStats();
+    n=snprintf(line,sizeof line,"D,%lu,LIDAR,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+        (unsigned long)now,(unsigned)ls->state,(unsigned long)ls->retries,
+        (unsigned long)ls->stream_breaks,(unsigned long)ls->descriptor_timeouts,
+        (unsigned long)ls->bad_descriptors,(unsigned long)ls->stream_timeouts,
+        (unsigned long)ls->uart_errors,(unsigned long)ls->last_uart_error,
+        (unsigned long)ls->overruns);
+    if(n>0&&n<(int)sizeof line)(void)W4Telemetry_SubmitLine(line,(uint16_t)n);
     task=(task+1U)%W4_TASK_COUNT;
 }
 

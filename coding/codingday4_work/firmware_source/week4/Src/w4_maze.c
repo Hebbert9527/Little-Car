@@ -46,10 +46,13 @@ static volatile bool auto_return_mode,auto_return_trigger;
 static volatile uint32_t auto_return_cmd_id;
 static float home_x,home_y;
 static volatile bool bounds_active;
-#define MAZE_WORLD_MIN_X 0.0f
-#define MAZE_WORLD_MAX_X 3.5f
-#define MAZE_WORLD_MIN_Y 0.0f
-#define MAZE_WORLD_MAX_Y 3.5f
+/* Allow +/-0.25 m tolerance around the nominal [0.0, 3.5] m 5x5 maze so a few
+   degrees of start placement skew never pinches the outer corridor shut while
+   still keeping A* from routing outside the maze perimeter (< 2*0.175 m). */
+#define MAZE_WORLD_MIN_X (-0.25f)
+#define MAZE_WORLD_MAX_X 3.75f
+#define MAZE_WORLD_MIN_Y (-0.25f)
+#define MAZE_WORLD_MAX_Y 3.75f
 static volatile uint32_t route_seq;
 /* Persistent 5 cm map and planner share packed evidence; no duplicated map. */
 static uint8_t grid[MAX_MAP_BYTES];
@@ -247,6 +250,9 @@ static void trail_record(float x_m,float y_m) {
             }
         }
     }
+    /* Only record outbound breadcrumbs; return detours/recoveries must never
+       append loops onto the explored outbound trail back to HOME. */
+    if(returning_mode) return;
     if(trail_len==0) trail_reset();
     int32_t xm=lroundf(x_m*1000.0f), ym=lroundf(y_m*1000.0f);
     if(xm<-30000||xm>30000||ym<-30000||ym>30000) return;
@@ -677,12 +683,38 @@ static const float planner_origin=(CENTER+0.5f)*CELL_M;
 static bool collision_line(Point2D a,Point2D b,bool is_return,float ignore_start) {
     return bresenham_line_check(&planner_map,a,b,PHYSICAL_RADIUS,ignore_start,is_return);
 }
-static bool route_safe(const Point2D *p,unsigned count,bool is_return,bool allow_start_escape) {
+static bool point_is_hard_wall(Point2D pt) {
+    int gx=(int)floorf(pt.x/CELL_M), gy=(int)floorf(pt.y/CELL_M);
+    if(gx<0 || gy<0 || gx>=WIDTH || gy>=WIDTH) return true;
+    return get_grid_val(&planner_map,gx,gy)==1;
+}
+static bool route_safe(const Point2D *p,unsigned count,bool is_return,
+                       bool allow_start_escape,bool allow_goal_escape) {
     if(count<2 || count>MAX_PATH_LEN) return false;
+    float total_len=0.0f;
+    if(allow_goal_escape) {
+        for(unsigned i=1;i<count;++i) {
+            if(!isfinite(p[i].x)||!isfinite(p[i].y)) return false;
+            total_len+=hypotf(p[i].x-p[i-1].x,p[i].y-p[i-1].y);
+        }
+    }
+    float cum_dist=0.0f;
     for(unsigned i=1;i<count;++i) {
         if(!isfinite(p[i].x)||!isfinite(p[i].y)) return false;
-        float ignore=(allow_start_escape && i==1)?0.25f:0.0f;
-        if(collision_line(p[i-1],p[i],is_return,ignore)) return false;
+        float seg_len=hypotf(p[i].x-p[i-1].x,p[i].y-p[i-1].y);
+        float ignore_start=(allow_start_escape && cum_dist<0.25f)?(0.25f-cum_dist):0.0f;
+        float rem_after=total_len-(cum_dist+seg_len);
+        float ignore_end=(allow_goal_escape && rem_after<0.25f)?(0.25f-rem_after):0.0f;
+        if(ignore_start>0.0f && ignore_start>=seg_len) {
+            if(point_is_hard_wall(p[i])) return false;
+        } else if(ignore_end>0.0f && ignore_end>=seg_len) {
+            if(point_is_hard_wall(p[i])) return false;
+        } else if(ignore_end>0.0f && ignore_start<=0.0f) {
+            if(collision_line(p[i],p[i-1],is_return,ignore_end)) return false;
+        } else {
+            if(collision_line(p[i-1],p[i],is_return,ignore_start)) return false;
+        }
+        cum_dist+=seg_len;
     }
     return true;
 }
@@ -697,7 +729,7 @@ static void commit_route(const Point2D *src,unsigned length) {
 /* Collect up to 3 well-separated safe goal candidates within GOAL_CLAMP_MAX_R_M
    when the requested goal lies inside or within PHYSICAL_RADIUS of a wall.
    Prefers closest to the requested goal, biased toward the robot's approach side. */
-static unsigned find_safe_goals(Point2D start,Point2D goal,Point2D out_cands[3]) {
+static unsigned find_safe_goals(Point2D start,Point2D goal,bool is_return,Point2D out_cands[3]) {
     int gcx=(int)floorf(goal.x/CELL_M), gcy=(int)floorf(goal.y/CELL_M);
     int r_cells=(int)ceilf(GOAL_CLAMP_MAX_R_M/CELL_M);
     float best_score[3]={1e9f,1e9f,1e9f};
@@ -709,11 +741,11 @@ static unsigned find_safe_goals(Point2D start,Point2D goal,Point2D out_cands[3])
             Point2D cand={(nx+0.5f)*CELL_M,(ny+0.5f)*CELL_M};
             float d_goal=hypotf(cand.x-goal.x,cand.y-goal.y);
             if(d_goal>GOAL_CLAMP_MAX_R_M+0.005f) continue;
-            if(check_collision(&planner_map,cand,PHYSICAL_RADIUS,false)) continue;
+            if(check_collision(&planner_map,cand,PHYSICAL_RADIUS,is_return)) continue;
             float d_start=hypotf(cand.x-start.x,cand.y-start.y);
             /* Slight extra penalty if inside PATH_CLEARANCE_RADIUS so A* prefers
                cleanly reachable cells; approach-side bias avoids jumping behind walls. */
-            float tight_pen=check_collision(&planner_map,cand,PATH_CLEARANCE_RADIUS,false)?0.04f:0.0f;
+            float tight_pen=check_collision(&planner_map,cand,PATH_CLEARANCE_RADIUS,is_return)?0.04f:0.0f;
             float score=d_goal+0.15f*d_start+tight_pen;
             /* Keep up to 3 distinct candidates (spaced >= 0.09 m apart). */
             bool merged=false;
@@ -751,20 +783,23 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
     Point2D effective_goal=goal;
     bool clamped=false;
     bool start_grazing=check_collision(&planner_map,start,PHYSICAL_RADIUS,is_return);
+    bool goal_grazing=is_return && !point_is_hard_wall(goal) &&
+                      check_collision(&planner_map,goal,PHYSICAL_RADIUS,is_return);
     int count=astar_plan(&planner_map,start,goal,previous_path,(int)previous_len,is_return,raw_path);
     if(count<2) {
         plan_failure=W4Planner_FailureReason();
-        if(!is_return && plan_failure && !strcmp(plan_failure,"GOAL_BLOCKED") &&
-           check_collision(&planner_map,goal,PHYSICAL_RADIUS,false)) {
+        if(plan_failure && !strcmp(plan_failure,"GOAL_BLOCKED") &&
+           check_collision(&planner_map,goal,PHYSICAL_RADIUS,is_return)) {
             Point2D cands[3];
-            unsigned nc=find_safe_goals(start,goal,cands);
+            unsigned nc=find_safe_goals(start,goal,is_return,cands);
             for(unsigned ci=0;ci<nc;++ci) {
                 int c_count=astar_plan(&planner_map,start,cands[ci],previous_path,
-                                       (int)previous_len,false,raw_path);
-                if(c_count>=2 && route_safe(raw_path,(unsigned)c_count,false,start_grazing)) {
+                                       (int)previous_len,is_return,raw_path);
+                if(c_count>=2 && route_safe(raw_path,(unsigned)c_count,is_return,start_grazing,false)) {
                     count=c_count;
                     effective_goal=cands[ci];
                     clamped=true;
+                    goal_grazing=false;
                     plan_failure=NULL;
                     break;
                 }
@@ -773,7 +808,7 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
         }
         if(count<2) return false;
     }
-    if(!route_safe(raw_path,(unsigned)count,is_return,start_grazing)) {
+    if(!route_safe(raw_path,(unsigned)count,is_return,start_grazing,goal_grazing)) {
         plan_failure="PATH_COLLISION"; return false;
     }
     memcpy(previous_path,raw_path,(size_t)count*sizeof(Point2D));
@@ -785,11 +820,11 @@ static bool plan(float x,float y,float gx,float gy,bool is_return) {
     /* Upstream bounded buffers can truncate a long path: never call that arrival.
        Check the endpoint and every connecting segment; fall back to raw A*. */
     if(length<2 || hypotf(cand[length-1].x-effective_goal.x,cand[length-1].y-effective_goal.y)>0.001f ||
-       !route_safe(cand,(unsigned)length,is_return,start_grazing)) {
+       !route_safe(cand,(unsigned)length,is_return,start_grazing,goal_grazing)) {
         length=(int)previous_len;
         cand=previous_path;
     }
-    if(length<2 || !route_safe(cand,(unsigned)length,is_return,start_grazing)) {
+    if(length<2 || !route_safe(cand,(unsigned)length,is_return,start_grazing,goal_grazing)) {
         plan_failure="PATH_COLLISION"; return false;
     }
     for(int i=0;i<length;++i) {
@@ -809,6 +844,12 @@ static bool build_trail_return_route(float cur_x,float cur_y) {
         float dx=cur_x-trail_x[i]*0.001f, dy=cur_y-trail_y[i]*0.001f;
         float d2=dx*dx+dy*dy;
         if(d2<best_d2) { best_d2=d2; best_idx=i; }
+    }
+    /* If an earlier breadcrumb (closer to HOME) is also within 0.15 m, jump to
+       it directly to skip any outbound dead-end loop. */
+    for(unsigned i=0;i<best_idx;++i) {
+        float dx=cur_x-trail_x[i]*0.001f, dy=cur_y-trail_y[i]*0.001f;
+        if(dx*dx+dy*dy <= 0.15f*0.15f) { best_idx=i; break; }
     }
     unsigned out_len=0;
     raw_path[out_len++]=(Point2D){cur_x,cur_y};
@@ -831,6 +872,7 @@ static bool build_trail_return_route(float cur_x,float cur_y) {
         W4Maze_GetHome(&hx,&hy);
         raw_path[out_len++]=(Point2D){hx,hy};
     }
+    goal_clamped=false;
     commit_route(raw_path,out_len);
     return true;
 }
@@ -866,6 +908,13 @@ unsigned W4Maze_RouteCount(void) { return route_ready?route_len:0; }
    triggers background replanning to stay inside explored corridors. */
 static bool remaining_blocked(const W4Pose *pose,bool *near_block) {
     *near_block=false;
+    if(route_is_trail_fallback) {
+        /* Breadcrumb fallback retraces the already-driven outbound corridor:
+           stay committed without halting motors or triggering mid-return
+           replans into unexplored space (proximity/stall recovery guards real
+           contact). */
+        return false;
+    }
     uint32_t key=W4Port_Lock();
     unsigned first=route_index+1;
     float v_now=track_speed_mps;
@@ -877,8 +926,11 @@ static bool remaining_blocked(const W4Pose *pose,bool *near_block) {
     odom_to_map(route[route_len-1].x,route[route_len-1].y,&gx_end,&gy_end);
     Point2D a={ax,ay};
     Point2D start_pt={ax+planner_origin,ay+planner_origin};
+    Point2D goal_pt={gx_end+planner_origin,gy_end+planner_origin};
     bool start_tight=check_collision(&planner_map,start_pt,PATH_CLEARANCE_RADIUS,false);
     bool start_grazing=start_tight && check_collision(&planner_map,start_pt,PHYSICAL_RADIUS,false);
+    bool goal_grazing=returning_mode && !point_is_hard_wall(goal_pt) &&
+                      check_collision(&planner_map,goal_pt,PHYSICAL_RADIUS,false);
     bool any_soft_block=false;
     float checked=0.0f;
     float check_horizon=returning_mode?3.0f:fmaxf(1.20f,near_thresh+0.80f);
@@ -901,9 +953,9 @@ static bool remaining_blocked(const W4Pose *pose,bool *near_block) {
                 return true;
             }
             /* Immediate stop (near_block) must match plan()/route_safe()'s
-               PHYSICAL_RADIUS + 0.25 m start-escape grace so a valid escape
-               route cannot immediately livelock itself on the next LiDAR scan. */
-            if(!(start_grazing && dist<0.25f) &&
+               PHYSICAL_RADIUS + 0.25 m start-escape (and RETURN goal-approach)
+               grace so a valid route cannot immediately livelock itself. */
+            if(!(start_grazing && dist<0.25f) && !(goal_grazing && end_dist<0.25f) &&
                check_collision(&planner_map,sample,PHYSICAL_RADIUS,false)) {
                 if(dist<near_thresh) *near_block=true;
                 return true;
@@ -1187,9 +1239,18 @@ void W4Maze_Poll(const W4NavSnapshot *n) {
         float hx,hy;
         W4Maze_GetHome(&hx,&hy);
         odom_to_map(hx,hy,&gx_m,&gy_m);
+        /* Return strictly inside explored corridors (is_return=true); never
+           gamble into unexplored '?' space via plan(..., false). If explored
+           A* cannot connect, retrace the clean outbound breadcrumb trail. */
         ok=plan(sx_m,sy_m,gx_m,gy_m,true);
-        if(!ok) ok=plan(sx_m,sy_m,gx_m,gy_m,false);
-        if(!ok) { ok=build_trail_return_route(n->pose.x_m,n->pose.y_m); used_trail=ok; }
+        if(!ok) {
+            if(route_ready && route_is_trail_fallback && !W4Noetic_OffPath()) {
+                need_leg=false;
+                return;
+            }
+            ok=build_trail_return_route(n->pose.x_m,n->pose.y_m);
+            used_trail=ok;
+        }
     } else {
         odom_to_map(n->target_x,n->target_y,&gx_m,&gy_m);
         ok=plan(sx_m,sy_m,gx_m,gy_m,false);

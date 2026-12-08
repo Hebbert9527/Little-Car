@@ -260,6 +260,7 @@ static int search_window(ServerMap* map, Point2D start, Point2D goal, Point2D* p
     if (!is_return && check_collision(map,goal,PHYSICAL_RADIUS,is_return)) return failed("GOAL_BLOCKED");
     if (is_return && get_grid_val(map, goal_grid_x, goal_grid_y) == 1) return failed("GOAL_BLOCKED");
     bool start_in_clearance = check_collision(map, start, PATH_CLEARANCE_RADIUS, is_return);
+    bool goal_in_clearance = is_return && check_collision(map, goal, PATH_CLEARANCE_RADIUS, is_return);
 
 
     // 【核心优化 2】：利用 32 位总线宽度成倍加速 16 位数组的初始化
@@ -384,16 +385,22 @@ static int search_window(ServerMap* map, Point2D start, Point2D goal, Point2D* p
             // 剔除邻居越界检查（已并入 evaluate_node_cost 处理）
             uint16_t penalty = evaluate_node_cost(map, nx, ny, is_return, r_phys2, r_l12, r_l22, r_l32, max_r);
             if (penalty == COLLISION_COST) {
-                /* Allow escaping out of a grazed start cell into open corridor. */
+                /* Allow escaping out of a grazed start cell (and approaching a
+                   grazed HOME cell during RETURN) into open corridor. */
                 int d_start_x = abs(nx - search_target_x);
                 int d_start_y = abs(ny - search_target_y);
+                int d_goal_x = abs(nx - search_start_x);
+                int d_goal_y = abs(ny - search_start_y);
                 bool inside_bounds = !map->has_bounds ||
                     (((nx + 0.5f) * grid_res >= map->min_x) && ((nx + 0.5f) * grid_res <= map->max_x) &&
                      ((ny + 0.5f) * grid_res >= map->min_y) && ((ny + 0.5f) * grid_res <= map->max_y));
                 bool near_start = start_in_clearance && inside_bounds &&
                                   d_start_x <= r_phys_g && d_start_y <= r_phys_g &&
                                   get_grid_val(map, nx, ny) != 1;
-                if (!near_start) continue;
+                bool near_goal = goal_in_clearance && inside_bounds &&
+                                 d_goal_x <= r_phys_g && d_goal_y <= r_phys_g &&
+                                 get_grid_val(map, nx, ny) != 1;
+                if (!near_start && !near_goal) continue;
                 penalty = INFLATE_L1_PENALTY_INT;
             }
 

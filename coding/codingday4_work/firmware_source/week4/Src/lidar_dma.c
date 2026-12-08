@@ -12,13 +12,15 @@ extern UART_HandleTypeDef huart1;
 enum
 {
     HAL_OPERATION_MS = 50,
-    STOP_SETTLE_MS = 40,
-    RESET_SETTLE_MS = 850,
-    DESCRIPTOR_TIMEOUT_MS = 2500,
-    HALF_TIMEOUT_MS = 250,
+    STOP_SETTLE_MS = 60,
+    RESET_SETTLE_MS = 1500,
+    DESCRIPTOR_TIMEOUT_MS = 4000,
+    FIRST_HALF_TIMEOUT_MS = 4000,
+    HALF_TIMEOUT_MS = 400,
     RETRY_DELAY_MS = 100,
     RETRY_COOLDOWN_MS = 500,
-    FAST_ATTEMPTS = 3
+    FAST_ATTEMPTS = 3,
+    RESET_RETRY_PERIOD = 3
 };
 
 static uint8_t stop_command[] = {0xA5, 0x25};
@@ -40,6 +42,7 @@ static volatile uint32_t last_event_ms;
 static volatile bool had_event;
 static uint32_t consumed;
 static size_t prefix_bytes;
+static uint32_t last_desc_received;
 
 static void enter(LidarDma_State state)
 {
@@ -102,6 +105,7 @@ static void recover(void)
        descriptors and partial records before another DMA session starts. */
     LidarParser_ResetStream();
     prefix_bytes = 0U;
+    last_desc_received = 0U;
     if (W4Queue_LidarReset() != osOK)
     {
         ++stats.queue_errors;
@@ -227,6 +231,7 @@ void LidarDma_Init(UART_HandleTypeDef *huart)
     produced = consumed = last_event_ms = 0U;
     had_event = false;
     prefix_bytes = 0U;
+    last_desc_received = 0U;
     uart_fault = sequence_fault = false;
 }
 
@@ -279,6 +284,7 @@ static void send_scan(void)
         uart_fault = sequence_fault = false;
         produced = consumed = 0U;
         had_event = false;
+        last_desc_received = 0U;
         receiving = true;
         /* A scan point can follow the final descriptor byte immediately. */
         const HAL_StatusTypeDef result = HAL_UART_Receive_DMA(uart, rx_ring, LIDAR_DMA_SIZE);
@@ -288,6 +294,10 @@ static void send_scan(void)
             (void)operation_ok(result);
             return;
         }
+        /* Clear EIE in circular DMA mode so a single-bit NE/FE glitch does not
+           make STM32 HAL abort DMA and stop the LiDAR; LidarParser_Feed()
+           resyncs past corrupted bytes without interrupting scanning. */
+        ATOMIC_CLEAR_BIT(uart->Instance->CR3, USART_CR3_EIE);
     }
 
     if (check_receiver() &&
@@ -319,7 +329,12 @@ static void poll_descriptor(void)
     uint32_t received = (produced == 1U) ? LIDAR_DMA_HALF_SIZE : (LIDAR_DMA_SIZE - remaining);
     if (received > LIDAR_DMA_HALF_SIZE)
         received = LIDAR_DMA_HALF_SIZE;
-    const uint32_t safe_bytes = (produced == 1U) ? received : (received > 0U ? received - 1U : 0U);
+    /* Leave a 1-byte guard while DMA is actively advancing; once DMA pauses
+       (e.g. after the 7-byte descriptor while C1 spins up its motor), all
+       received bytes have settled in SRAM and must be inspected directly. */
+    const bool settled = (produced == 1U) || (received > 0U && received == last_desc_received);
+    last_desc_received = received;
+    const uint32_t safe_bytes = settled ? received : (received > 0U ? received - 1U : 0U);
     if (safe_bytes < sizeof scan_descriptor)
         return;
 
@@ -372,8 +387,10 @@ static void poll_stream(void)
     if (!check_receiver())
         return;
     const uint32_t sequence = produced;
-    const uint32_t progress_ms = had_event ? last_event_ms : state_started_ms;
-    if (elapsed(progress_ms, HALF_TIMEOUT_MS) && sequence == produced)
+    const bool got_half = had_event;
+    const uint32_t progress_ms = got_half ? last_event_ms : state_started_ms;
+    const uint32_t timeout_ms = got_half ? HALF_TIMEOUT_MS : FIRST_HALF_TIMEOUT_MS;
+    if (elapsed(progress_ms, timeout_ms) && sequence == produced)
     {
         ++stats.stream_timeouts;
         recover();
@@ -439,6 +456,15 @@ void LidarDma_ProcessBlock(const W4LidarBlock *block)
         return;
     }
 
+    /* Observe non-fatal USART SR glitches (NE/FE/ORE) while DMA is actively
+       reading DR (the SR read + next DMA DR read clears the flag in hardware). */
+    const uint32_t sr_err = uart->Instance->SR & (USART_SR_ORE | USART_SR_NE | USART_SR_FE);
+    if (sr_err != 0U)
+    {
+        ++stats.uart_errors;
+        stats.last_uart_error = sr_err;
+    }
+
     /* The seven-byte descriptor (plus any leading residual bytes) exists only in session's first half. */
     if (sequence != 1U) prefix_bytes = 0U;
     if (prefix_bytes > sizeof staging) prefix_bytes = sizeof staging;
@@ -455,8 +481,10 @@ void LidarDma_ProcessBlock(const W4LidarBlock *block)
 
 void LidarDma_Poll(void)
 {
-    /* Slow retries use STOP so a late boot response cannot trigger a reset loop. */
-    const bool reset_before_scan = attempt > 1U && attempt <= FAST_ATTEMPTS;
+    /* Send STOP on attempt 1 for fast startup, then periodically issue RESET
+       (attempts 2, 5, 8, ...) so a Protection-Stop C1 can always self-recover. */
+    const bool reset_before_scan =
+        attempt >= 2U && ((attempt - 2U) % RESET_RETRY_PERIOD) == 0U;
     switch (stats.state)
     {
     case LIDAR_DMA_SEND_SYNC:
@@ -506,7 +534,7 @@ void LidarDma_Poll(void)
         const uint32_t delay_ms = attempt < FAST_ATTEMPTS ? RETRY_DELAY_MS : RETRY_COOLDOWN_MS;
         if (elapsed(state_started_ms, delay_ms))
         {
-            if (attempt <= FAST_ATTEMPTS)
+            if (attempt < UINT32_MAX)
                 ++attempt;
             ++stats.retries;
             enter(LIDAR_DMA_SEND_SYNC);
