@@ -14,6 +14,18 @@
 **/.mypy_cache/
 **/.ruff_cache/
 
+# 遥测与运行日志
+**/logs/
+
+# 编译中间文件与测试构建产物（保留最终烧录固件 .elf/.hex/.bin）
+**/build/cortex_tests/
+**/build/*/obj/
+**/build/**/*.o
+**/build/**/*.log
+**/build/**/*.map
+**/build/**/objects.list
+**/readback_verify.bin
+
 # 系统文件
 .DS_Store
 Thumbs.db
