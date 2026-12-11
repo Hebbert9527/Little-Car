@@ -109,6 +109,17 @@ SECTIONS { . = 0x10000; .text : { *(.text*) *(.rodata*) }
         )],
     ]
     cases.append(("navigation_maze", maze_sources, ["-DW4_CALIBRATED", "-DW4_MAZE"], False))
+    button_sources = [
+        "tests/navigation/test_button_ui.c", "tests/navigation/mock_port.c",
+        *[f"week4/Src/{n}.c" for n in (
+            "w4_common", "w4_pose_single", "w4_control", "w4_motor", "w4_path",
+            "w4_bt_rx", "w4_calibration", "w4_wheel_speed", "w4_maze",
+            "w4_button_ui",
+            "w4_noetic_planner_algo", "w4_noetic_priority_queue",
+            "w4_noetic_path_smoother", "w4_noetic_motion",
+        )],
+    ]
+    cases.append(("button_ui", button_sources, ["-DW4_CALIBRATED", "-DW4_MAZE"], False))
     cases.append(("noetic_planner", [
         "tests/navigation/test_noetic_planner.c",
         *[f"week4/Src/w4_noetic_{name}.c" for name in ("planner_algo", "priority_queue", "path_smoother")],

@@ -156,6 +156,11 @@ static void dispatch(void) {
     if(!busy) {
         w4_nav.state=W4_PLANNING; w4_nav.cmd_id=c.cmd_id;
         w4_nav.target_x=c.x_m; w4_nav.target_y=c.y_m; w4_nav.fault=0;
+#ifdef W4_MAZE
+        if(c.type==W4_CMD_MAZE || c.type==W4_CMD_ROUND) {
+            w4_bt_goal_x=c.x_m; w4_bt_goal_y=c.y_m; w4_bt_goal_valid=true;
+        }
+#endif
     }
     W4Port_Unlock(k);
     if(busy) { W4Ack(c.cmd_id,"BUSY","NAV_ACTIVE"); return; }

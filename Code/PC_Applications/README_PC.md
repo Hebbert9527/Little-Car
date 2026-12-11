@@ -53,7 +53,7 @@ python -B monitor.py --port COM5 --headless --duration 10 --command STOP
 | S | ms,imu_timer_triggers,imu_completed,imu_failed,sem_coalesced,imu_calibrated,oled_status |
 | Q | ms,lidar_depth,lidar_capacity,cmd_depth,cmd_capacity,path_depth,path_capacity,cmd_full,path_backpressure |
 | T | ms,task_id,name,priority,stack_bytes,wakes,max_period_us,max_elapsed_us,max_jitter_us,deadline_misses,min_free_stack_bytes |
-| D | ms,event,...（如 `HOME`、`MAZE_ROUTE`、`MAZE_PATH`、`MAZE_LEG`、`GOAL_CLAMPED`、`GOAL_CHECK`、`MAZE_RECOVER`、`EXIT_REACHED`） |
+| D | ms,event,...（如 `HOME`、`MAZE_ROUTE`、`MAZE_PATH`、`MAZE_LEG`、`GOAL_CLAMPED`、`GOAL_CHECK`、`MAZE_RECOVER`、`EXIT_REACHED`、`BTN_K1_ROUND`、`BTN_K2_RETURN`） |
 
 `D`、`Q`、`B`、`S` 保留原始文本字段便于扩展，`T` 按任务 ID 保存最新记录；Demo 模式的界面标题与状态明确标注为模拟数据。
 
@@ -75,13 +75,13 @@ python -B tests/run_cortex_tests.py
 ARM 编译器也可通过 `ARM_GCC` 环境变量或 `PATH` 指定，未指定时 `tools/build.py` 会自动搜索工程/父目录 `.tools`、STM32CubeIDE 及常见独立工具链目录。默认输出为 `STM32_Project/build/maze/Week4_Integrated.{elf,hex,bin}`，构建命令与诊断记录在 `STM32_Project/build/maze/build.log`。
 
 - `PC_Applications/tools/test_python.py`：运行 39 项 PC 端测试（覆盖协议编解码、命令范围校验、5×5 迷宫格转换、增量地图 `U`/`M` 解析、MCU 重启复位、断流命令处理与构建脚本搜索），无需 GUI/BLE/Unicorn 依赖。
-- `STM32_Project/tests/run_cortex_tests.py`：运行 10 组 Cortex-M4 仿真固件回归（依赖 ARM GCC、Unicorn 与 pyelftools）。硬件 BLE 吞吐、真实 GUI 交互与物理 I2C 时序仍需实机验证。
+- `STM32_Project/tests/run_cortex_tests.py`：运行 11 组 Cortex-M4 仿真固件回归（含按键消抖与状态机回归，依赖 ARM GCC、Unicorn 与 pyelftools）。硬件 BLE 吞吐、真实 GUI 交互与物理 I2C 时序仍需实机验证。
 
 接线及实车验收见 `STM32_Project/README_HARDWARE.md`。
 
 ## 迷宫导航
 
-加载迷宫固件后，先保持小车静止等待 IMU 完成 200 样本标定，随后使用 `START,gx,gy,DIR`（标准 5×5 迷宫模式，启用隐式外边界 `[-0.25, 3.75]×[-0.25, 3.75] m` 与静态永久墙体记忆）或 `RESET`（原点 `(0, 0)` 自由建图模式）建立新地图。`MAZE,x,y` 与 `ROUND,x,y` 接受当前世界坐标系内每轴 `[-5, +5] m` 的目标（`ROUND` 到达终点后自动返回起点 `HOME`），`RETURN` 可随时抢占当前任务返回初始起点；主板规划成功后返回 `MAZE_ACCEPTED` / `RETURN_ACCEPTED` 并开始执行，`STOP` 沿用既有紧急停车入口，`GOTO` 保留定长直行与正交坐标测试语义。
+加载迷宫固件后，先保持小车静止等待 IMU 完成 200 样本标定，随后使用 `START,gx,gy,DIR`（标准 5×5 迷宫模式，启用隐式外边界 `[-0.25, 3.75]×[-0.25, 3.75] m` 与静态永久墙体记忆）或 `RESET`（原点 `(0, 0)` 自由建图模式）建立新地图。`MAZE,x,y` 与 `ROUND,x,y` 接受当前世界坐标系内每轴 `[-5, +5] m` 的目标（`ROUND` 到达终点后自动返回起点 `HOME`），`RETURN` 可随时抢占当前任务返回初始起点；主板规划成功后返回 `MAZE_ACCEPTED` / `RETURN_ACCEPTED` 并开始执行，`STOP` 沿用既有紧急停车入口，`GOTO` 保留定长直行与正交坐标测试语义。板端同时支持静止状态下 PA0 电位器调速（通过 `SPEED_MMPS_*` ACK 同步更新 PC 端速度显示）以及完成 `START`/`RESET` 后由板端按键 K1（PC4，启动往返）与 K2（PC5，静止/到达后立即返航）触发任务，PC 端自动接收对应 `A`/`D` 帧并同步绘制去程与返程轨迹。
 
 当前地图为 **213×213、每格 0.05 m（5 cm）**，覆盖 `±5.3 m` 范围。`M` 整行帧格式为 `M,epoch,row,dx_mm,dy_mm,cell_mm,center,scan_age_ms,cells`，当前 `cell_mm=50`、`center=106`，每行 213 个字符（`#` 为确认墙、`.` 为已观测自由、`?` 为未知；`scan_age_ms=4294967295` 表示尚未收到有效扫描）。前端同时兼容旧版 49 / 107 字符 `M` 帧。
 

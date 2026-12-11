@@ -26,8 +26,8 @@ python -B tests/run_cortex_tests.py
 PC 端单元测试在 `Code/PC_Applications` 目录执行 `python -B tools/test_python.py`。
 
 - `../PC_Applications/tools/test_python.py`：运行 39 项 PC 协议、前端状态机与构建脚本单元测试（仅依赖 Python 标准库）。
-- `tests/run_cortex_tests.py`：使用 ARM GCC 编译生产 C 源码（配合 HAL/RTOS 测试替身）并在 Unicorn Cortex-M4 仿真器上运行 10 组软件回归（含 IMU/偏置/恢复、偏航校准、OLED/I2C 共享、Noetic A* 规划器及 25 阶段迷宫闭环仿真）。软件仿真不模拟 FreeRTOS 抢占与物理电气时序，仍需上板实测验证。
-- `tools/build.py`：默认使用 `-DUSE_HAL_DRIVER -DSTM32F446xx -DW4_ENABLE_RTOS -DW4_MAZE -DW4_CALIBRATED -DW4_LIDAR_RANGE_OFFSET_M=0.258f` 编译全部固件源码，输出至 `build/maze/Week4_Integrated.elf`、`.hex`、`.bin`（日志在 `build/maze/build.log`）。如自动找不到编译器，可通过 `ARM_GCC` 环境变量或 `--gcc` 指定 `arm-none-eabi-gcc`。工具链来源为 Arm GNU Toolchain（https://developer.arm.com/Tools%20and%20Software/GNU%20Toolchain）。
+- `tests/run_cortex_tests.py`：使用 ARM GCC 编译生产 C 源码（配合 HAL/RTOS 测试替身）并在 Unicorn Cortex-M4 仿真器上运行 11 组软件回归（含 IMU/偏置/恢复、偏航校准、OLED/I2C 共享、Noetic A* 规划器、K1/K2 按键消抖与状态机及 25 阶段迷宫闭环仿真）。软件仿真不模拟 FreeRTOS 抢占与物理电气时序，仍需上板实测验证。
+- `tools/build.py`：默认使用 `-DUSE_HAL_DRIVER -DSTM32F446xx -DW4_ENABLE_RTOS -DW4_MAZE -DW4_CALIBRATED -DW4_LIDAR_RANGE_OFFSET_M=0.258f` 编译全部固件源码，输出至 `build/maze/Week4_Integrated.elf`、`.hex`、`.bin`（日志在 `build/maze/build.log`）。如自动找不到编译器，可通过 `ARM_GCC` 环境变量或 `--gcc` 指定 `arm-none-eabi-gcc`。工具链来源为 Arm GNU Toolchain。
 
 如需覆盖屏幕尺寸、地址或自定义输出子目录，可执行：
 
@@ -96,7 +96,7 @@ PC 程序说明见 `PC_Applications/README_PC.md`。默认每 50 ms 发送 IMU (
 | `W4Imu` | `osPriorityAboveNormal2` | 1536 B | 10 ms（TIM5 100 Hz 触发二值信号量 `Sem_ImuTick`） |
 | `W4BleRx` | `osPriorityAboveNormal1` | 1536 B | 事件驱动（USART3 RX 中断通知） |
 | `W4Lidar` | `osPriorityAboveNormal` | 2048 B | 事件驱动（`Q_Lidar` DMA 半块就绪） |
-| `W4BleTx` | `osPriorityNormal1` | 2048 B | 50 ms 周期发布 + USART3 TX DMA 事件驱动 |
+| `W4BleTx` | `osPriorityNormal1` | 2048 B | 50 ms 周期发布与 ADC 电位器轮询 + 20 ms 按键轮询 + USART3 TX DMA 事件驱动 |
 | `W4Path` | `osPriorityNormal` | 2048 B | 队列/周期轮询（路径生成与迷宫 SLAM/A* 规划） |
 | `W4Oled` | `osPriorityLow` | 1536 B | 50 ms 周期分块刷新 |
 
@@ -109,6 +109,7 @@ PC 程序说明见 `PC_Applications/README_PC.md`。默认每 50 ms 发送 IMU (
 3. 展示 7 个任务的优先级、配置栈与实测栈余量、10/50 ms 周期与事件唤醒；展示三个队列的数据结构、容量（8/8/64）和溢出/回压策略。
 4. 完成目标导航及迷宫往返试验，用实际测量记录终点 X/Y 误差和航向误差，同时保留 PC 遥测日志；不能只把内部里程计当成真实位置。
 5. 运动中测试 `STOP`、传感器失效保护、复位后再次导航以及碰墙/近障脱困恢复。
+6. 静止状态测试 PA0 电位器调速与 PC4/PC5 按键（K1 启动往返、K2 立即返航 + 100 ms 消抖），确认开机未发 `START`/`RESET` 时按 K1 无反应，且小车行进期间电位器与按键均锁定忽略。
 
 Cortex-M4 软件仿真和 ARM 编译仅证明软件逻辑回归与链接；OLED 型号、接线、电气时序、物理路径和终点精度均需实物验证。
 
@@ -123,6 +124,15 @@ Cortex-M4 软件仿真和 ARM 编译仅证明软件逻辑回归与链接；OLED 
 | RPLIDAR C1 RX/TX | STM32 USART1 TX/RX，PA9/PA10，CN10-21/33（460800 bps，RX 循环 DMA2 Stream2，250 B / 10 ms 半块） |
 | 逻辑左（原物理右） | PB6/PB7 TIM4 CH1/2，编码器 PA6/PA7 TIM3，1561.60 计数/圈 |
 | 逻辑右（原物理左） | PB14/PB15 TIM12 CH1/2，编码器 PC6/PC7 TIM8，1559.45 计数/圈 |
+| 电位器调速（ADC1） | PA0，CN8-1 / A0（ADC1_IN0，3.3 V & GND），静止单次轮询调速（`0.08–0.40 m/s`，可用 `--define W4_ENABLE_ADC_UI=0` 关闭） |
+| 按键 K1（启动往返） | PC4，CN10-34（紧邻 CN10-33 / PA10），接 GND 低电平有效，内部上拉 + 100 ms 软件消抖 |
+| 按键 K2（立即返航） | PC5，CN10-6（紧邻 CN10-5 / PB9），接 GND 低电平有效，内部上拉 + 100 ms 软件消抖 |
+
+本地人机交互行为（见 `week4/Inc/w4_adc_ui.h`、`week4/Src/w4_adc_ui.c`、`week4/Inc/w4_button_ui.h`、`week4/Src/w4_button_ui.c`，默认启用，可分别用 `--define W4_ENABLE_ADC_UI=0`、`--define W4_ENABLE_BUTTON_UI=0` 关闭）：
+- **PA0 电位器调速**：仅在静止/到达状态下以 20 Hz 单次软件轮询采样（无 DMA/中断），启动及停车后先做 200 ms 预热锚定，超过死区才更新巡航上限（`0.08–0.40 m/s`）并回报 `SPEED_MMPS_*` ACK；蓝牙下发 `SPEED,v` 后自动重锚定不互抢，运行期间完全锁定。若未接电位器，建议编译时关闭 `W4_ENABLE_ADC_UI=0` 或将 PA0 接地，避免模拟悬空噪声。
+- **K1/K2 实体按键**：仅在静止或到达状态生效（`PLANNING`/`TRACKING`/停车或复位过程中忽略），采用 20 ms 轮询 + 100 ms 对称软件消抖与单次边沿触发。
+- 开机后须先通过蓝牙发送 `START` 或 `RESET` 设定起点与地图，否则按 K1 无反应、小车不启动；就绪后按 K1 触发 `ROUND` 往返，优先复用蓝牙最近一次 `ROUND`/`MAZE` 目标，未设置时使用默认出口 `(1.75, 2.45)` m（5×5 格 `(2,3)`，支持 `W4_BTN_DEFAULT_GOAL_X_M`/`W4_BTN_DEFAULT_GOAL_Y_M` 宏覆盖）。
+- 静止/到达状态且已设起点或已到达终点后按 K2 触发 `RETURN` 返航至当前 `HOME`。
 
 当前迷宫导航核心配置（见 `planner_config.h`、`w4_maze.c`、`w4_noetic_motion.c`、`w4_control.c`）：
 

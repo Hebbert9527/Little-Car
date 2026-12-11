@@ -73,5 +73,8 @@ bool W4Control_CalibrationReady(uint32_t now); /* caller holds port lock */
 extern W4Stats w4_stats;
 extern bool w4_stop_pending;
 extern bool w4_reset_pending;
+extern bool w4_pose_configured;
+extern bool w4_bt_goal_valid;
+extern float w4_bt_goal_x, w4_bt_goal_y;
 extern uint32_t w4_stop_epoch, w4_control_stop_epoch;
 #endif

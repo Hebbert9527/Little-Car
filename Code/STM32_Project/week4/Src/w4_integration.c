@@ -27,6 +27,8 @@
 #include "w4_imu_rtos.h"
 #include "w4_i2c_bus.h"
 #include "w4_oled.h"
+#include "w4_adc_ui.h"
+#include "w4_button_ui.h"
 #include "lidar_dma.h"
 #ifdef W4_MAZE
 #include "w4_maze.h"
@@ -200,6 +202,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *h)
 static void tx_publish_periodic(uint32_t now)
 {
     W4Runtime_Begin(W4_TASK_TX,osKernelGetTickCount());
+    W4AdcUi_Poll(now);
     char line[TX_LINE_MAX];
     W4ImuSample imu;
     if (W4Imu_GetSnapshot(&imu) && imu.valid) {
@@ -265,14 +268,21 @@ static void tx_diagnostics(uint32_t now)
 void W4BluetoothTxTask(void *argument)
 {
     (void)argument;
-    uint32_t deadline = osKernelGetTickCount() + 50U;
+    uint32_t now_tick = osKernelGetTickCount();
+    uint32_t deadline = now_tick + 50U;
+    uint32_t btn_deadline = now_tick + 20U;
     bool dma_busy = false;
-    uint32_t last_diagnostics=osKernelGetTickCount();
+    uint32_t last_diagnostics = now_tick;
     static char line[TX_LINE_MAX];   /* static: must stay valid during DMA */
     for (;;) {
-        if((uint32_t)(osKernelGetTickCount()-last_diagnostics)>=1000){
-            last_diagnostics=osKernelGetTickCount();
+        now_tick = osKernelGetTickCount();
+        if((uint32_t)(now_tick-last_diagnostics)>=1000){
+            last_diagnostics=now_tick;
             tx_diagnostics(HAL_GetTick());
+        }
+        if ((int32_t)(now_tick - btn_deadline) >= 0) {
+            W4ButtonUi_Poll(HAL_GetTick());
+            btn_deadline = now_tick + 20U;
         }
         if (!dma_busy && s_tx_mbox != NULL &&
             osMessageQueueGet(s_tx_mbox, line, 0U, 0U) == osOK) {
@@ -284,23 +294,28 @@ void W4BluetoothTxTask(void *argument)
                 ++s_tx_errors;
             }
         }
-        uint32_t wait = W4Period_Remaining(deadline, osKernelGetTickCount());
+        now_tick = osKernelGetTickCount();
+        uint32_t tx_wait = W4Period_Remaining(deadline, now_tick);
+        uint32_t btn_wait = W4Period_Remaining(btn_deadline, now_tick);
+        uint32_t wait = tx_wait < btn_wait ? tx_wait : btn_wait;
         uint32_t f = osThreadFlagsWait(W4_FLAG_TX_COMPLETE | W4_FLAG_TX_MAILBOX | W4_FLAG_TX_ERROR,
                                        osFlagsWaitAny, wait);
-        if (f & osFlagsError) {                 /* timeout → 50 ms publication */
-            tx_publish_periodic(HAL_GetTick());
-            deadline += 50U;
-        } else {
+        if (!(f & osFlagsError)) {
             if (f & W4_FLAG_TX_COMPLETE) dma_busy = false;
             if (f & W4_FLAG_TX_ERROR) {
                 dma_busy = false;
                 ++s_tx_errors;
                 (void)HAL_UART_AbortTransmit(&huart3);  /* TX only; keep RX IT */
             }
-            if ((int32_t)(osKernelGetTickCount() - deadline) >= 0) {
-                tx_publish_periodic(HAL_GetTick());
-                deadline += 50U;
-            }
+        }
+        now_tick = osKernelGetTickCount();
+        if ((int32_t)(now_tick - btn_deadline) >= 0) {
+            W4ButtonUi_Poll(HAL_GetTick());
+            btn_deadline = now_tick + 20U;
+        }
+        if ((int32_t)(now_tick - deadline) >= 0) {
+            tx_publish_periodic(HAL_GetTick());
+            deadline += 50U;
         }
     }
 }
@@ -322,6 +337,8 @@ void W4Integration_Start(void)
     Week3Board_InitLidar();
     if (Week3Board_InitI2c() != HAL_OK) W4Rtos_Fatal(0x201U, 0U);
     if (week3_init_errors != 0U)        W4Rtos_Fatal(0x202U, week3_init_errors);
+    (void)W4AdcUi_Init();
+    (void)W4ButtonUi_Init();
 
     W4InitResult r = W4Rtos_Init();   /* kernel + Q_Lidar/Q_Cmd/Q_Path + sem + mutex + 7 tasks */
     if (r != W4_INIT_OK) W4Rtos_Fatal((uint32_t)r, 0U);

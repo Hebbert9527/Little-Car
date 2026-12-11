@@ -18,6 +18,9 @@ W4NavSnapshot w4_nav;
 W4Stats w4_stats;
 bool w4_stop_pending;
 bool w4_reset_pending;
+bool w4_pose_configured;
+bool w4_bt_goal_valid;
+float w4_bt_goal_x, w4_bt_goal_y;
 uint32_t w4_stop_epoch, w4_control_stop_epoch;
 
 float W4Wrap(float a) {
@@ -59,6 +62,7 @@ bool W4HardwareReady(void) {
 void W4Nav_Init(void) {
     memset(&w4_nav, 0, sizeof(w4_nav)); memset(&w4_stats, 0, sizeof(w4_stats));
     w4_stop_pending = w4_reset_pending = false; w4_stop_epoch = w4_control_stop_epoch = 0;
+    w4_pose_configured = false; w4_bt_goal_valid = false; w4_bt_goal_x = 0.0f; w4_bt_goal_y = 0.0f;
     w4_nav.pose = (W4Pose){W4Port_Millis(), 0, 0, W4_PI / 2, 1}; W4Motor_Stop();
 }
 

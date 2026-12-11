@@ -334,7 +334,7 @@ static void control_step(uint32_t now) {
         straight_heading=reset_pose.theta_rad;
         w4_nav.state=W4_STOPPED; w4_nav.fault=0; w4_nav.cmd_id=0;
         w4_nav.target_x=reset_pose.x_m; w4_nav.target_y=reset_pose.y_m;
-        w4_nav.wp_index=0; w4_reset_pending=false; have_time=false;
+        w4_nav.wp_index=0; w4_reset_pending=false; w4_pose_configured=true; have_time=false;
     }
     W4Port_Unlock(k);
     if(stopping) { stop_control(); last_ms=now; have_time=true; return; }
